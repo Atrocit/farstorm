@@ -90,10 +90,39 @@ export class PostgresqlDriver extends EventEmitter implements Driver {
 		clearTimeout(connectionTimeoutListener);
 		this.successfullyConnected = true;
 
-		await client.query((options?.readOnly ?? false) ? 'begin; set transaction read only;' : 'begin;');
+		// Send `begin` right before the first query instead of now, so a transaction that never queries
+		// costs no round trips. Queries that start before `begin` finishes share this one promise.
+		const beginQuery = (options?.readOnly ?? false) ? 'begin; set transaction read only;' : 'begin;';
+		let beginPromise: Promise<void> | null = null;
+		const begin = () => {
+			beginPromise ??= client.query(beginQuery).then(
+				() => undefined,
+				(e) => {
+					self.emit('error', {
+						message: 'Detected query error',
+						error: e,
+						query: beginQuery,
+					});
+					throw e;
+				},
+			);
+			return beginPromise;
+		};
+
+		// True once `begin` succeeded, so `rollback` knows whether there is a transaction to end
+		const hasBegun = async () => {
+			if (beginPromise == null) return false;
+			try {
+				await beginPromise;
+				return true;
+			} catch {
+				return false;
+			}
+		};
 
 		return {
 			async query(query: string, params: any[]) {
+				await begin();
 				try {
 					const result = await client.query(query, params);
 					if (Array.isArray(result)) {
@@ -111,11 +140,15 @@ export class PostgresqlDriver extends EventEmitter implements Driver {
 				}
 			},
 			async commit() {
-				await client.query('commit');
+				if (beginPromise != null) {
+					// A failed `begin` rejects here without releasing the client, like a failed `commit`; the rollback that follows releases it
+					await beginPromise;
+					await client.query('commit');
+				}
 				client.release();
 			},
 			async rollback() {
-				await client.query('rollback');
+				if (await hasBegun()) await client.query('rollback');
 				client.release();
 			},
 		};
