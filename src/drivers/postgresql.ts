@@ -1,5 +1,5 @@
 import { Pool, types } from 'pg';
-import { Driver, TransactionControls } from './Driver.js';
+import { Driver, POSTGRESQL_MAX_BIND_PARAMETERS, TransactionControls } from './Driver.js';
 import EventEmitter from '../helpers/MyEventEmitter.js';
 
 export type ConnectionDetails = {
@@ -29,6 +29,7 @@ types.setTypeParser(1700, (value) => parseFloat(value));
 export class PostgresqlDriver extends EventEmitter implements Driver {
 	private pool: Pool;
 	private successfullyConnected: boolean = false;
+	readonly maxBindParameters = POSTGRESQL_MAX_BIND_PARAMETERS;
 
 	constructor(connectionDetails: ConnectionDetails) {
 		super();

@@ -1,6 +1,6 @@
 import format from 'pg-format';
 import { ChangeTracker } from './transaction/ChangeTracker.js';
-import { Driver } from './drivers/Driver.js';
+import { Driver, PGLITE_MAX_BIND_PARAMETERS } from './drivers/Driver.js';
 import { ConnectionDetails as DummyConnectionDetails, DummyDriver } from './drivers/dummy.js';
 import type { ConnectionDetails as PgLiteConnectionDetails } from './drivers/pglite.js';
 import { ConnectionDetails as PgConnectionDetails, PostgresqlDriver } from './drivers/postgresql.js';
@@ -53,6 +53,11 @@ const rowLockWaitSql: Record<RowLockWait, string> = {
 };
 
 type FindOneOptions = { lock?: RowLockOptions };
+
+// Appends all items to the target array. Unlike target.push(...items), this does not overflow the call stack for large arrays.
+function appendAll<T>(target: T[], items: T[]) {
+	for (let i = 0; i < items.length; i++) target.push(items[i]);
+}
 
 // Describes the options for the findMany function
 // Makes sure that you cannot set an offset/limit without also specifying an orderBy
@@ -137,6 +142,7 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 			this.driver = new (class LazyPgLiteDriver extends EventEmitter {
 				private real: any | null = null;
 				private cd: PgLiteConnectionDetails;
+				readonly maxBindParameters = PGLITE_MAX_BIND_PARAMETERS;
 				constructor(cd: PgLiteConnectionDetails) {
 					super();
 					this.cd = cd;
@@ -778,7 +784,7 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 				}
 
 				// Do not drop a row that we cannot match to an entity. Return it after the matched rows.
-				unmatchedRows.push(...resultRows.slice(rowIndex));
+				appendAll(unmatchedRows, resultRows.slice(rowIndex));
 			};
 
 			// Insert new entities
@@ -787,23 +793,33 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 				const rawFields = Object.keys(entitiesToInsert[0])
 					.filter(rawFieldName => entityDefinition.fields[snakeCaseToCamelCase(rawFieldName)] == null || !isNullable(entityDefinition.fields[snakeCaseToCamelCase(rawFieldName)].nullableOnInput) || entitiesToInsert.some(e => e[rawFieldName] != null));
 
-				let insertResult;
+				let insertResult: any[];
 				if (rawFields.length > 0) {
-					// Generate values to insert
-					let paramCounter = 0;
-					const valuesSqlString = entitiesToInsert.map(_ => {
-						const params = [];
-						for (let i = 0; i < rawFields.length; i++) {
-							paramCounter++;
-							params.push(`$${paramCounter}`);
-						}
-						return '(' + params.join(',') + ')';
-					}).join(', ');
-					const rawValues = entitiesToInsert.flatMap(e => rawFields.map(f => e[f] ?? null));
+					// The database accepts a limited number of bind parameters in one statement.
+					// Split the insert into chunks that stay within this limit. All chunks run in the same transaction, in input order.
+					const rowsPerChunk = Math.max(1, Math.floor(this.driver.maxBindParameters / rawFields.length));
+					const columnsSql = rawFields.map(f => format(`%I`, f)).join(', ');
 
-					const insertQuery = `insert into "${tableName}" (${rawFields.map(f => format(`%I`, f)).join(', ')}) values ${valuesSqlString} returning *`;
-					if (this.auditLoggingEnabled && entityDefinition.auditLogging == 'ENABLED') {
-						const auditWrappedInsertQuery = `
+					insertResult = [];
+					for (let chunkStart = 0; chunkStart < entitiesToInsert.length; chunkStart += rowsPerChunk) {
+						const chunk = entitiesToInsert.length <= rowsPerChunk ? entitiesToInsert : entitiesToInsert.slice(chunkStart, chunkStart + rowsPerChunk);
+
+						// Generate values to insert
+						let paramCounter = 0;
+						const valuesSqlString = chunk.map(_ => {
+							const params = [];
+							for (let i = 0; i < rawFields.length; i++) {
+								paramCounter++;
+								params.push(`$${paramCounter}`);
+							}
+							return '(' + params.join(',') + ')';
+						}).join(', ');
+						const rawValues = chunk.flatMap(e => rawFields.map(f => e[f] ?? null));
+
+						const insertQuery = `insert into "${tableName}" (${columnsSql}) values ${valuesSqlString} returning *`;
+						let chunkResult;
+						if (this.auditLoggingEnabled && entityDefinition.auditLogging == 'ENABLED') {
+							const auditWrappedInsertQuery = `
 							with inserted_rows as (
 								${insertQuery}
 							), audit_log_insertions as (
@@ -822,9 +838,16 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 							)
 							select * from inserted_rows;
 						`;
-						insertResult = await nativeQuery({ sql: auditWrappedInsertQuery, params: rawValues });
-					} else {
-						insertResult = await nativeQuery({ sql: insertQuery, params: rawValues });
+							chunkResult = await nativeQuery({ sql: auditWrappedInsertQuery, params: rawValues });
+						} else {
+							chunkResult = await nativeQuery({ sql: insertQuery, params: rawValues });
+						}
+
+						if (chunk === entitiesToInsert) {
+							insertResult = chunkResult;
+						} else {
+							appendAll(insertResult, chunkResult);
+						}
 					}
 				} else {
 					const insertQuery = `insert into "${tableName}" default values returning *`;

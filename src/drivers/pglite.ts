@@ -1,4 +1,4 @@
-import { Driver, TransactionControls } from './Driver.js';
+import { Driver, PGLITE_MAX_BIND_PARAMETERS, TransactionControls } from './Driver.js';
 import EventEmitter from '../helpers/MyEventEmitter.js';
 import { PGlite, types } from '@electric-sql/pglite';
 import { fuzzystrmatch } from '@electric-sql/pglite/contrib/fuzzystrmatch';
@@ -13,6 +13,7 @@ export type ConnectionDetails = {
 
 export class PgLiteDriver extends EventEmitter implements Driver {
 	private pglite: PGlite;
+	readonly maxBindParameters = PGLITE_MAX_BIND_PARAMETERS;
 
 	constructor(connectionDetails: ConnectionDetails) {
 		super();
