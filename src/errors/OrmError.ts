@@ -154,11 +154,13 @@ function messageFromCodeAndContext(code: OrmCode, context: OrmErrorContext) {
 
 export class OrmError extends Error {
 
+	code: OrmCode;
 	explanation: string;
 	queries?: QueryStatsQuery[];
 
 	constructor(code: OrmCode, context: OrmErrorContext, queries?: QueryStatsQuery[]) {
 		super(messageFromCodeAndContext(code, context));
+		this.code = code;
 		this.explanation = ormCodeMap[code].explanation;
 		this.queries = queries;
 	}
