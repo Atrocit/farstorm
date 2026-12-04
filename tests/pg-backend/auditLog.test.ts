@@ -184,6 +184,34 @@ describe('Postgres: audit log functionality', () => {
 		await cleanup();
 	});
 
+	it('records the correct audit diff for each entity in a multi-row delete', async () => {
+		const { db, cleanup } = await setup();
+
+		await db.inTransaction(async ({ nativeQuery, saveMany, deleteByIds }) => {
+			const todoItems = await saveMany('TodoItem', [
+				{ description: 'First item' },
+				{ description: 'Second item' },
+				{ description: 'Third item' },
+			]);
+			await deleteByIds('TodoItem', todoItems.map(todoItem => todoItem.id));
+
+			const auditLogs = await nativeQuery(sql`
+				select entity_id::text as "entityId", diff
+				from audit_log
+				where "table" = 'todo_item' and type = 'DELETE'
+			`);
+
+			expect(auditLogs).toHaveLength(3);
+			for (const todoItem of todoItems) {
+				const auditLog = auditLogs.find(auditLog => auditLog.entityId == todoItem.id);
+				expect(auditLog.diff.id).toEqual({ old: Number(todoItem.id), new: null });
+				expect(auditLog.diff.description).toEqual({ old: todoItem.description, new: null });
+			}
+		});
+
+		await cleanup();
+	});
+
 	it('noop should generate an empty audit log item', async () => {
 		const { db, cleanup } = await setup();
 		await db.inTransaction(async ({ nativeQuery, findOne, saveOne, deleteByIds }) => {
