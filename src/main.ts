@@ -66,6 +66,28 @@ function orderByToSql<ED extends BaseEntityDefinitions, E extends EntityDefiniti
 	return orderByClause; // this function will become more complicated later on
 }
 
+// Names of the CTE and the extra column that findManyAndCount uses for the total amount of rows
+const findManyCountCte = '__farstorm_count';
+const findManyTotalColumn = '__farstorm_total';
+
+// SQL in a where or order by clause that can change the meaning of the single findManyAndCount query: the end of a statement, or a clause of its own (such as limit, group by or for update).
+// findManyAndCount then uses two queries, as before. A false match (for example a column named "limit") only costs a round trip.
+const findManyAndCountUnsafeSql = /;|\b(order|group|having|window|limit|offset|fetch|for|union|intersect|except)\b/i;
+
+// An order by clause with only column names (or positions) and sort directions, such as `"created_at" desc nulls last, id`
+// Such a clause cannot remove rows, unlike for example a set-returning function.
+const orderByTermSql = String.raw`("[^"]+"|\w+)(\.("[^"]+"|\w+))?(\s+(asc|desc))?(\s+nulls\s+(first|last))?`;
+const simpleOrderBySql = new RegExp(`^\\s*${orderByTermSql}(\\s*,\\s*${orderByTermSql})*\\s*$`, 'i');
+
+// True if the findManyAndCount query for these options gives no rows only when no row matches the where clause
+function emptyPageMeansNoMatch<ED extends BaseEntityDefinitions, E extends EntityDefinition<ED>>(options: FindManyOptions<ED, E> | undefined): boolean {
+	if (options == null) return true;
+	if (options.orderBy != null && !simpleOrderBySql.test(options.orderBy.sql)) return false;
+	const offset = 'offset' in options ? options.offset : null;
+	const limit = 'limit' in options ? options.limit : null;
+	return !(offset != null && offset > 0) && !(limit != null && limit <= 0);
+}
+
 function rowLockToSql(lock: RowLockOptions | undefined, entity: string, operation: string): SqlStatement {
 	if (lock == null) return { sql: '', params: [] };
 
@@ -242,6 +264,9 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 
 		// Keep track of the stuff we inserted/updated/deleted within this transaction, log number of queries etc.
 		const queryStatistics: QueryStats = { queries: [] };
+
+		// The dummy driver does not run the SQL, so the results of its queries do not have to agree with each other
+		const driverRunsSql = !(this.driver instanceof DummyDriver);
 		const changedEntities = new ChangeTracker<EntityName<ED>>();
 
 		/**
@@ -597,21 +622,55 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 		}
 
 		/**
-		 * Fetches multiple entities from the database
+		 * Builds the select statement for findMany
+		 * selectList is the part between select and from, and must not contain parameters
 		 */
-		async function findMany<N extends EntityName<ED>>(entityName: N, options?: FindManyOptions<ED, EntityByName<ED, N>>): Promise<OutputTypeByName<ED>[N][]> {
-			if (transactionControls == null) throw new OrmError('ORM-1000', { entity: entityName as string, operation: 'findMany' });
-
+		function findManySql<N extends EntityName<ED>>(entityName: N, options: FindManyOptions<ED, EntityByName<ED, N>> | undefined, selectList: string = '*'): SqlStatement {
 			const empty: SqlStatement = { sql: '', params: [] };
-			const sqlStatement = mergeSql(
-				{ sql: `select * from "${camelCaseToSnakeCase(entityName as string)}"`, params: [] },
+			return mergeSql(
+				{ sql: `select ${selectList} from "${camelCaseToSnakeCase(entityName as string)}"`, params: [] },
 				options?.where != null ? mergeSql({ sql: 'where', params: [] }, whereClauseToSql(options.where)) : empty,
 				options?.orderBy != null ? mergeSql({ sql: 'order by', params: [] }, orderByToSql(options.orderBy)) : empty,
 				options != null && 'offset' in options && options.offset != null ? { sql: 'offset $1', params: [ options.offset ] } : empty,
 				options != null && 'limit' in options && options.limit != null ? { sql: 'limit $1', params: [ options.limit ] } : empty,
 				rowLockToSql(options?.lock, entityName as string, 'findMany'),
 			);
-			const rows = await nativeQuery(sqlStatement);
+		}
+
+		/**
+		 * Builds the select statement for findManyAndCount: the findMany statement, where each row also gets the total amount of rows that match the where clause
+		 * A CTE counts the rows, so the page part keeps the same query plan as findMany (an index scan can stop at the limit).
+		 * A window function such as count(*) over () would make PostgreSQL read all matching rows before it returns the first one.
+		 */
+		function findManyAndCountSql<N extends EntityName<ED>>(entityName: N, options: FindManyOptions<ED, EntityByName<ED, N>> | undefined): SqlStatement {
+			const tableName = camelCaseToSnakeCase(entityName as string);
+			const page = findManySql(entityName, options, `*, (select "amount" from "${findManyCountCte}") as "${findManyTotalColumn}"`);
+
+			// In the page statement, the where clause comes first and thus has the parameters $1 to $n, numbered the same as in mergeSql(where).
+			// The CTE uses that same text, so it refers to the same parameters: the parameters are sent once, the same as for findMany.
+			// The CTE does not go through mergeSql, because mergeSql would number the parameters again.
+			const where = options?.where != null ? mergeSql(whereClauseToSql(options.where)).sql : 'true';
+
+			// The total is the count of all matching rows minus the count of matching rows with a null id.
+			// This is the same number as count("id"), which count() uses, but it is faster:
+			// - count(*) does not read "id", so it can use an index-only scan on the columns of the where clause
+			// - with an index on "id" (such as the primary key), the second count is a lookup that finds no rows
+			// The line breaks around the where clause make sure that a -- comment at its end cannot hide the closing parenthesis.
+			const countCte = `with "${findManyCountCte}" as (select`
+				+ ` (select count(*) from "${tableName}" where (\n${where}\n))`
+				+ ` - (select count(*) from "${tableName}" where (\n${where}\n) and "id" is null)`
+				+ ' as "amount")';
+
+			return { sql: `${countCte}\n${page.sql}`, params: page.params };
+		}
+
+		/**
+		 * Fetches multiple entities from the database
+		 */
+		async function findMany<N extends EntityName<ED>>(entityName: N, options?: FindManyOptions<ED, EntityByName<ED, N>>): Promise<OutputTypeByName<ED>[N][]> {
+			if (transactionControls == null) throw new OrmError('ORM-1000', { entity: entityName as string, operation: 'findMany' });
+
+			const rows = await nativeQuery(findManySql(entityName, options));
 
 			// Update loaded entities cache
 			updateCacheWithNewEntities(entityName, rows);
@@ -638,11 +697,43 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 
 		/**
 		 * Finds both a limited amount of entities and the total amount of entities that match the where clause
-		 * This can be useful in paginated contexts=
+		 * This can be useful in paginated contexts
+		 * Gets the page and the total in one query when possible, see findManyAndCountSql
 		 */
 		async function findManyAndCount<N extends EntityName<ED>>(entityName: N, options?: FindManyOptions<ED, EntityByName<ED, N>>): Promise<{ results: OutputTypeByName<ED>[N][], total: number }> {
-			const results = await findMany(entityName, options);
-			const total = await count(entityName, options == null ? undefined : { where: options?.where });
+			const countOptions = options == null ? undefined : { where: options?.where };
+
+			// With a row lock, keep the two queries: the count then runs after the page query has its locks, as before.
+			// Outside a transaction, this path also gives the same error as before.
+			// Also keep the two queries for where or order by clauses that could change the meaning of the single query.
+			const unsafeSql = findManyAndCountUnsafeSql.test(options?.where?.sql ?? '') || findManyAndCountUnsafeSql.test(options?.orderBy?.sql ?? '');
+			if (transactionControls == null || options?.lock != null || unsafeSql) {
+				const results = await findMany(entityName, options);
+				const total = await count(entityName, countOptions);
+				return { results, total };
+			}
+
+			const rows = await nativeQuery(findManyAndCountSql(entityName, options));
+			const totalFromRows: number | undefined = rows.length > 0 && findManyTotalColumn in rows[0] ? rows[0][findManyTotalColumn] : undefined;
+
+			// The total column is not part of the entity
+			for (const row of rows) delete row[findManyTotalColumn];
+
+			// Update loaded entities cache
+			updateCacheWithNewEntities(entityName, rows);
+
+			// Output the fetched entities as full entity objects
+			const results = rows.map(r => createOutputTypeFromRawSqlType(entityName, r)) as OutputTypeByName<ED>[N][];
+
+			if (totalFromRows !== undefined) return { results, total: totalFromRows };
+
+			// No row and no offset or limit that can skip rows, thus no row matches the where clause.
+			// Do not count again: in a parallel plan, PostgreSQL can calculate the CTE before it finds that there are no rows.
+			if (rows.length == 0 && driverRunsSql && emptyPageMeansNoMatch(options)) return { results, total: 0 };
+
+			// Otherwise there is no total in the rows, so count as before: an offset can be past the last row, or a limit of 0 gives no rows.
+			// A row without the total column can only come from a driver that does not run the SQL (such as the dummy driver).
+			const total = await count(entityName, countOptions);
 			return { results, total };
 		}
 
