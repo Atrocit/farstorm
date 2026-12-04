@@ -1025,16 +1025,26 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 
 			// Run the afterCommit event listeners
 			// This should run after the current function completes though, hence the setTimeout()
+			// A listener error must never become an unhandled rejection, so every listener promise gets a catch that cannot throw
+			const reportListenerError = (error: unknown) => {
+				try {
+					this.emit('error', { message: 'Uncaught error in afterCommit listener', error });
+				} catch (emitError) {
+					// Without an 'error' listener, emit() throws. There is nobody to report the error to, so we ignore it
+				}
+			};
 			setTimeout(() => {
 				(transactionConfig?.afterCommitListeners ?? []).forEach(listener => {
+					// The listener error must reach inTransaction, so that it rolls back the listener's transaction
 					this.inTransaction(
-						(dbFunc) => listener(changedEntities, dbFunc).catch(e => this.emit('error', { message: 'Uncaught error in afterCommit listener', error: e })),
+						(dbFunc) => listener(changedEntities, dbFunc),
 						{ ...transactionConfig, afterCommitListeners: [] },
-					);
+					).catch(reportListenerError);
 				});
 
 				(transactionConfig?.afterCommitListenersNonTransactional ?? []).forEach(listener => {
-					listener(changedEntities, transactionConfig ?? {}).catch(e => this.emit('error', { message: 'Uncaught error in afterCommit listener', error: e }));
+					// The async wrapper also catches a listener that throws synchronously
+					(async () => listener(changedEntities, transactionConfig ?? {}))().catch(reportListenerError);
 				});
 			}, 0);
 
