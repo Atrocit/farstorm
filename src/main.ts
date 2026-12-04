@@ -952,13 +952,13 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 									now(),
 									txid_current(),
 									'${tableName}',
-									deleted_rows.id,
+									deleted_row.id,
 									'DELETE',
-									(select jsonb_object_agg(old.key, jsonb_build_object('old', old_value, 'new', null)) as changed_fields 
-										from deleted_rows, jsonb_each(to_jsonb(deleted_rows)) as old(key, old_value)
+									(select jsonb_object_agg(old.key, jsonb_build_object('old', old.old_value, 'new', null)) as changed_fields
+										from jsonb_each(to_jsonb(deleted_row)) as old(key, old_value)
 									),
 									${format(`%L`, JSON.stringify(auditMetadata))}
-								from deleted_rows
+								from deleted_rows as deleted_row
 						)
 						select * from deleted_rows;
 					`,
