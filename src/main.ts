@@ -9,6 +9,7 @@ import { EntityCache } from './transaction/EntityCache.js';
 import { OrmError } from './errors/OrmError.js';
 import { SchemaValidationError } from './errors/SchemaValidationError.js';
 import EventEmitter from './helpers/MyEventEmitter.js';
+import { scheduleMacrotask } from './helpers/macrotask.js';
 import { mergeSql, sql, SqlStatement } from './helpers/sql.js';
 import { RelationCache } from './transaction/RelationCache.js';
 import { BaseEntityDefinitions } from './types/BaseEntityDefinitions.js';
@@ -1074,7 +1075,9 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 			transactionControls = null;
 
 			// Run the afterCommit event listeners
-			// This should run after the current function completes though, hence the setTimeout()
+			// This should run after the current function completes though, hence the later macrotask
+			// The drivers use the same mechanism when a transaction starts. Thus these listeners start before
+			// a transaction that the caller starts immediately after this one requests its connection.
 			// A listener error must never become an unhandled rejection, so every listener promise gets a catch that cannot throw
 			const reportListenerError = (error: unknown) => {
 				try {
@@ -1083,7 +1086,7 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 					// Without an 'error' listener, emit() throws. There is nobody to report the error to, so we ignore it
 				}
 			};
-			setTimeout(() => {
+			scheduleMacrotask(() => {
 				(transactionConfig?.afterCommitListeners ?? []).forEach(listener => {
 					// The listener error must reach inTransaction, so that it rolls back the listener's transaction
 					this.inTransaction(
@@ -1096,7 +1099,7 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 					// The async wrapper also catches a listener that throws synchronously
 					(async () => listener(changedEntities, transactionConfig ?? {}))().catch(reportListenerError);
 				});
-			}, 0);
+			});
 
 			return passthroughReturnType;
 		} catch (e) {

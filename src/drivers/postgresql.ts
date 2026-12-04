@@ -1,6 +1,7 @@
 import { Pool, types } from 'pg';
 import { Driver, POSTGRESQL_MAX_BIND_PARAMETERS, TransactionControls } from './Driver.js';
 import EventEmitter from '../helpers/MyEventEmitter.js';
+import { nextMacrotask } from '../helpers/macrotask.js';
 
 export type ConnectionDetails = {
 	type: 'postgresql',
@@ -59,8 +60,12 @@ export class PostgresqlDriver extends EventEmitter implements Driver {
 	async startTransaction(options?: { readOnly?: boolean }): Promise<TransactionControls> {
 		const self = this;
 
-		// This is to ensure other promise chains finish before starting new transactions, to avoid deadlocks
-		await new Promise(resolve => setTimeout(resolve, 0));
+		// Wait for a later macrotask before this transaction requests its connection. This gives these guarantees:
+		//  - Synchronous code, promise chains and process.nextTick callbacks that are pending now finish first,
+		//    so a connection that they release is free before this transaction asks for one
+		//  - A loop that only starts transactions cannot keep the event loop busy, timers and I/O callbacks get a turn
+		//  - Transactions request their connection in the order in which they start
+		await nextMacrotask();
 
 		// This checks and makes sure to warn/error if we cannot connect to the database in a reasonable time frame
 		const connectionTimeout = 30;
