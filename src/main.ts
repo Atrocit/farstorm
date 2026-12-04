@@ -755,8 +755,33 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 			const entitiesToUpdate = rawEntities.filter(e => e['id'] != null && Object.keys(e).some(field => field != 'id'));
 			const entitiesToRefresh = rawEntities.filter(e => e['id'] != null && Object.keys(e).every(field => field == 'id'));
 
+			// The result is returned in input order. Each slot holds the row of the entity at that position in the input.
+			type RawEntity = typeof rawEntities[number];
+			type RawRow = RawSqlType<ED, EntityByName<ED, N>>;
+			const inputIndexByEntity = new Map(rawEntities.map((e, index) => [ e, index ]));
+			const rowsInInputOrder = new Array<RawRow | undefined>(rawEntities.length);
+			const unmatchedRows: RawRow[] = [];
+			const putRowsInInputOrder = (writtenEntities: RawEntity[], resultRows: RawRow[]) => {
+				// Each statement returns one row in statement order, so the rows align with the entities
+				if (resultRows.length == writtenEntities.length) {
+					writtenEntities.forEach((e, i) => { rowsInInputOrder[inputIndexByEntity.get(e)!] = resultRows[i]; });
+					return;
+				}
+
+				// A statement can return no row, for example an update of an ID that does not exist. Match the rows in sequence by ID.
+				let rowIndex = 0;
+				for (const e of writtenEntities) {
+					if (rowIndex < resultRows.length && e['id'] != null && String(resultRows[rowIndex]['id']) == String(e['id'])) {
+						rowsInInputOrder[inputIndexByEntity.get(e)!] = resultRows[rowIndex];
+						rowIndex++;
+					}
+				}
+
+				// Do not drop a row that we cannot match to an entity. Return it after the matched rows.
+				unmatchedRows.push(...resultRows.slice(rowIndex));
+			};
+
 			// Insert new entities
-			const rows = [];
 			if (entitiesToInsert.length > 0) {
 				// Generate field names to insert, leaving out fields that are nullable on input and are null for the entire batch
 				const rawFields = Object.keys(entitiesToInsert[0])
@@ -798,10 +823,8 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 							select * from inserted_rows;
 						`;
 						insertResult = await nativeQuery({ sql: auditWrappedInsertQuery, params: rawValues });
-						rows.push(...insertResult);
 					} else {
 						insertResult = await nativeQuery({ sql: insertQuery, params: rawValues });
-						rows.push(...insertResult);
 					}
 				} else {
 					const insertQuery = `insert into "${tableName}" default values returning *`;
@@ -828,8 +851,10 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 						`;
 					});
 					insertResult = await nativeQuery({ sql: insertQueries.join('; '), params: [] });
-					rows.push(...insertResult);
 				}
+
+				// PostgreSQL returns the rows of a multi-row insert in the order of its values list
+				putRowsInInputOrder(entitiesToInsert, insertResult);
 
 				// Update the list of changes
 				changedEntities.addInsertedEntities(entityName, insertResult.map(r => r.id));
@@ -894,7 +919,7 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 
 				// Execute all the updates in batch
 				const updateResult = await nativeQuery({ sql: updateQueries.map(q => q.sql).join('; '), params: [] });
-				rows.push(...updateResult);
+				putRowsInInputOrder(entitiesToUpdate, updateResult);
 
 				// Update the list of changes
 				changedEntities.addUpdatedEntities(entityName, updateResult.map(r => r.id));
@@ -911,10 +936,12 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 				const refreshedRows = await nativeQuery({ sql: `select * from "${tableName}" where "id" = any($1)`, params: [ ids ] });
 				const refreshedRowsById = Object.fromEntries(refreshedRows.map(row => [ row.id, row ]));
 				const orderedRows = ids.map(id => refreshedRowsById[id]).filter(row => row != null);
-				rows.push(...orderedRows);
+				entitiesToRefresh.forEach(e => { rowsInInputOrder[inputIndexByEntity.get(e)!] = refreshedRowsById[e['id']]; });
 				updateCacheWithNewEntities(entityName, orderedRows);
 			}
 
+			// Entities without a row (for example an ID that does not exist) are left out, as before
+			const rows = [ ...rowsInInputOrder.filter((row): row is RawRow => row != null), ...unmatchedRows ];
 			return rows.map(row => createOutputTypeFromRawSqlType(entityName, row)) as OutputTypeByName<ED>[N][];
 		};
 
