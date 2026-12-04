@@ -9,3 +9,16 @@ export function hideRelations<T>(input: T): T {
 	}
 	return output;
 }
+
+/**
+ * Lets all pending promise continuations and process.nextTick callbacks run, without a wait for a later macrotask.
+ * Timers, setImmediate callbacks and I/O callbacks do not run during this wait.
+ */
+export async function drainMicrotasks(): Promise<void> {
+	for (let round = 0; round < 3; round++) {
+		for (let i = 0; i < 100; i++) await Promise.resolve();
+		await new Promise<void>((resolve) => {
+			process.nextTick(resolve);
+		});
+	}
+}
