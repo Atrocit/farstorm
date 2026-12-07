@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Farstorm, sql } from '../../src/main.js';
+import { PgLiteDriver } from '../../src/drivers/pglite.js';
 
 describe('PGLite: transaction errors', () => {
 	async function setup() {
@@ -45,5 +46,18 @@ describe('PGLite: transaction errors', () => {
 			message: 'Detected query error',
 			query: 'select * from table_that_does_not_exist;',
 		}));
+	});
+
+	it('runs a query that waits for the PGlite transaction when the rollback starts, inside the transaction', async () => {
+		const { db } = await setup();
+		const driver = (db as unknown as { driver: PgLiteDriver }).driver;
+
+		const transaction = await driver.startTransaction();
+		const waitingQuery = transaction.query('insert into transaction_test (id) values (1);', []);
+		await transaction.rollback();
+		await waitingQuery;
+
+		const rows = await db.inTransaction(({ nativeQuery }) => nativeQuery(sql`select * from transaction_test;`));
+		expect(rows).toEqual([]);
 	});
 });

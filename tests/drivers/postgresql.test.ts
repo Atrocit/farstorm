@@ -177,6 +177,33 @@ describe('PostgreSQL driver', () => {
 		expect(release).toHaveBeenCalledOnce();
 	});
 
+	it('runs a query that waits for begin when the commit starts, before the commit', async () => {
+		const driver = new PostgresqlDriver(connectionDetails);
+		let finishBegin: () => void = () => {};
+		const query = vi.fn((sqlQuery: string) => {
+			if (sqlQuery == 'begin;') return new Promise((resolve) => {
+				finishBegin = () => resolve({ rows: [] });
+			});
+			return Promise.resolve({ rows: [] });
+		});
+		const { release } = mockPool(driver, query);
+
+		const transaction = await driver.startTransaction();
+		const waitingQuery = transaction.query('update x set y = 1', []);
+		const commit = transaction.commit();
+		await drainMicrotasks();
+		finishBegin();
+
+		await waitingQuery;
+		await commit;
+		expect(query.mock.calls).toEqual([
+			[ 'begin;' ],
+			[ 'update x set y = 1', [] ],
+			[ 'commit' ],
+		]);
+		expect(release).toHaveBeenCalledOnce();
+	});
+
 	it('releases the client after a failed begin inside inTransaction', async () => {
 		const db = new Farstorm(connectionDetails, {});
 		const beginError = new Error('begin failed');
