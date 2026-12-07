@@ -2,6 +2,7 @@ import { Pool, types } from 'pg';
 import { Driver, POSTGRESQL_MAX_BIND_PARAMETERS, TransactionControls } from './Driver.js';
 import EventEmitter from '../helpers/MyEventEmitter.js';
 import { nextMacrotask } from '../helpers/macrotask.js';
+import { OrmError } from '../errors/OrmError.js';
 
 export type ConnectionDetails = {
 	type: 'postgresql',
@@ -126,9 +127,19 @@ export class PostgresqlDriver extends EventEmitter implements Driver {
 			}
 		};
 
+		// Set when the commit or the rollback starts. A query after this must not go to the client:
+		// it would run after `commit` or `rollback`, outside of the transaction, maybe after the client is released.
+		let closed = false;
+		const assertOpen = () => {
+			if (closed) throw new OrmError('ORM-1000', { operation: 'query' });
+		};
+
 		return {
 			async query(query: string, params: any[]) {
+				assertOpen();
 				await begin();
+				// Check again, because the commit or the rollback can start while this query waits for `begin`
+				assertOpen();
 				try {
 					const result = await client.query(query, params);
 					if (Array.isArray(result)) {
@@ -146,6 +157,7 @@ export class PostgresqlDriver extends EventEmitter implements Driver {
 				}
 			},
 			async commit() {
+				closed = true;
 				if (beginPromise != null) {
 					// A failed `begin` rejects here without releasing the client, like a failed `commit`; the rollback that follows releases it
 					await beginPromise;
@@ -154,6 +166,7 @@ export class PostgresqlDriver extends EventEmitter implements Driver {
 				client.release();
 			},
 			async rollback() {
+				closed = true;
 				if (await hasBegun()) await client.query('rollback');
 				client.release();
 			},

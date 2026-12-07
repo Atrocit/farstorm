@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Farstorm, sql } from '../../src/main.js';
+import { PgLiteDriver } from '../../src/drivers/pglite.js';
 
 describe('PGLite: transaction errors', () => {
 	async function setup() {
@@ -45,5 +46,15 @@ describe('PGLite: transaction errors', () => {
 			message: 'Detected query error',
 			query: 'select * from table_that_does_not_exist;',
 		}));
+	});
+
+	it('rejects a query that starts after the rollback started', async () => {
+		const driver = new PgLiteDriver({ type: 'pglite' });
+		const transaction = await driver.startTransaction();
+		await transaction.query('create table closed_transaction_test (id bigint primary key);', []);
+
+		const rollback = transaction.rollback();
+		await expect(transaction.query('insert into closed_transaction_test (id) values (1);', [])).rejects.toThrow('ORM-1000');
+		await rollback;
 	});
 });

@@ -151,6 +151,49 @@ describe('PostgreSQL driver', () => {
 		expect(release).toHaveBeenCalledOnce();
 	});
 
+	it('rejects a query that starts after the rollback started, and does not send it', async () => {
+		const driver = new PostgresqlDriver(connectionDetails);
+		const { query, release } = mockPool(driver);
+
+		const transaction = await driver.startTransaction();
+		await transaction.query('select 1', []);
+		const rollback = transaction.rollback();
+		await expect(transaction.query('update x set y = 1', [])).rejects.toThrow('ORM-1000');
+		await rollback;
+
+		expect(query.mock.calls).toEqual([
+			[ 'begin;' ],
+			[ 'select 1', [] ],
+			[ 'rollback' ],
+		]);
+		expect(release).toHaveBeenCalledOnce();
+	});
+
+	it('rejects a query that waits for begin when the commit starts', async () => {
+		const driver = new PostgresqlDriver(connectionDetails);
+		let finishBegin: () => void = () => {};
+		const query = vi.fn((sqlQuery: string) => {
+			if (sqlQuery == 'begin;') return new Promise((resolve) => {
+				finishBegin = () => resolve({ rows: [] });
+			});
+			return Promise.resolve({ rows: [] });
+		});
+		const { release } = mockPool(driver, query);
+
+		const transaction = await driver.startTransaction();
+		const waitingQuery = transaction.query('update x set y = 1', []);
+		const commit = transaction.commit();
+		finishBegin();
+
+		await expect(waitingQuery).rejects.toThrow('ORM-1000');
+		await commit;
+		expect(query.mock.calls).toEqual([
+			[ 'begin;' ],
+			[ 'commit' ],
+		]);
+		expect(release).toHaveBeenCalledOnce();
+	});
+
 	it('releases the client after a failed begin inside inTransaction', async () => {
 		const db = new Farstorm(connectionDetails, {});
 		const beginError = new Error('begin failed');

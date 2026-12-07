@@ -1037,7 +1037,12 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 		 */
 		const validateSchema = async (schemaName?: string): Promise<SchemaValidationResult> => validateSchemaActual(this.entityDefinitions, nativeQuery, schemaName);
 
-		transactionControls = await this.driver.startTransaction();
+		// `transactionControls` refers to the connection only while the transaction accepts queries. The functions in DbFunctions
+		// reject with ORM-1000 when it is null. `connection` keeps the reference for the commit and the rollback.
+		const connection = await this.driver.startTransaction();
+		transactionControls = connection;
+		// True when a commit or a rollback has ended the transaction and released the connection
+		let connectionReleased = false;
 		try {
 			// Execute the main transaction function
 			const dbFunctions: DbFunctions<ED> = {
@@ -1071,8 +1076,11 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 			await ownedRelationCache.waitForAllResolved();
 			await inverseRelationCache.waitForAllResolved();
 
-			await transactionControls.commit();
+			// Stop new queries before the commit starts, not after it. A branch that the executor did not await can still start a query.
+			// Without this, that query can go to the connection after `commit` and run outside of the transaction.
 			transactionControls = null;
+			await connection.commit();
+			connectionReleased = true;
 
 			// Run the afterCommit event listeners
 			// This should run after the current function completes though, hence the later macrotask
@@ -1112,14 +1120,17 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 			} catch (emitError) {
 				// We'll try to emit the error, but if we can't, we'll just ignore it
 			}
-			if (transactionControls != null) {
-				await transactionControls.rollback();
-				transactionControls = null;
+			// Stop new queries before the rollback starts, not after it. Other branches of the executor (for example in a Promise.all)
+			// can still run. Without this, a query that they start can go to the connection after `rollback`, and its changes are committed.
+			transactionControls = null;
+			if (!connectionReleased) {
+				await connection.rollback();
+				connectionReleased = true;
 			}
 			throw e;
 		} /* v8 ignore next -- @preserve */ finally {
-			if (transactionControls != null) await transactionControls.rollback();
 			transactionControls = null;
+			if (!connectionReleased) await connection.rollback();
 		}
 	}
 }

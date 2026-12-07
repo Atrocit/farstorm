@@ -1,6 +1,7 @@
 import { Driver, PGLITE_MAX_BIND_PARAMETERS, TransactionControls } from './Driver.js';
 import EventEmitter from '../helpers/MyEventEmitter.js';
 import { nextMacrotask } from '../helpers/macrotask.js';
+import { OrmError } from '../errors/OrmError.js';
 import { PGlite, types } from '@electric-sql/pglite';
 import { fuzzystrmatch } from '@electric-sql/pglite/contrib/fuzzystrmatch';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
@@ -44,11 +45,16 @@ export class PgLiteDriver extends EventEmitter implements Driver {
 		//  - Transactions request their connection in the order in which they start
 		await nextMacrotask();
 
+		// Set when the commit or the rollback starts. PGlite itself accepts queries until its `ROLLBACK` finishes,
+		// and a query that it gets after `ROLLBACK` runs outside of the transaction.
+		let closed = false;
+
 		return new Promise((resolve, reject) => {
 			const pgliteTransaction = this.pglite.transaction<void>((tx) => {
 				return new Promise((commitTransaction, rollbackTransaction) => {
 					resolve({
 						async query(query: string, params: any[]) {
+							if (closed) throw new OrmError('ORM-1000', { operation: 'query' });
 							try {
 								const result = params.length == 0 ? await tx.exec(query) : await tx.query(query, params);
 								if (Array.isArray(result)) {
@@ -66,10 +72,12 @@ export class PgLiteDriver extends EventEmitter implements Driver {
 							}
 						},
 						async commit() {
+							closed = true;
 							commitTransaction();
 							await Promise.allSettled([ pgliteTransaction ]);
 						},
 						async rollback() {
+							closed = true;
 							rollbackTransaction();
 							await Promise.allSettled([ pgliteTransaction ]);
 						},
