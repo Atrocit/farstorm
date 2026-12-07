@@ -892,21 +892,28 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 					const rowsPerChunk = Math.max(1, Math.floor(this.driver.maxBindParameters / rawFields.length));
 					const columnsSql = rawFields.map(f => format(`%I`, f)).join(', ');
 
+					// A field that is nullable on input and has no value in a row gets the column default, not null.
+					// This gives the same result as a batch where the field has no value in all rows, which leaves out the column.
+					const usesDefaultWhenNull = rawFields.map(rawFieldName => {
+						const fieldDefinition = entityDefinition.fields[snakeCaseToCamelCase(rawFieldName)];
+						return fieldDefinition != null && isNullable(fieldDefinition.nullableOnInput);
+					});
+
 					insertResult = [];
 					for (let chunkStart = 0; chunkStart < entitiesToInsert.length; chunkStart += rowsPerChunk) {
 						const chunk = entitiesToInsert.length <= rowsPerChunk ? entitiesToInsert : entitiesToInsert.slice(chunkStart, chunkStart + rowsPerChunk);
 
 						// Generate values to insert
-						let paramCounter = 0;
-						const valuesSqlString = chunk.map(_ => {
-							const params = [];
-							for (let i = 0; i < rawFields.length; i++) {
-								paramCounter++;
-								params.push(`$${paramCounter}`);
-							}
+						const rawValues: any[] = [];
+						const valuesSqlString = chunk.map(e => {
+							const params = rawFields.map((f, i) => {
+								const value = e[f] ?? null;
+								if (value == null && usesDefaultWhenNull[i]) return 'default';
+								rawValues.push(value);
+								return `$${rawValues.length}`;
+							});
 							return '(' + params.join(',') + ')';
 						}).join(', ');
-						const rawValues = chunk.flatMap(e => rawFields.map(f => e[f] ?? null));
 
 						const insertQuery = `insert into "${tableName}" (${columnsSql}) values ${valuesSqlString} returning *`;
 						let chunkResult;
@@ -1176,7 +1183,7 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 			// Run the afterCommit event listeners
 			// This should run after the current function completes though, hence the later macrotask
 			// The drivers use the same mechanism when a transaction starts. Thus these listeners start before
-			// a transaction that the caller starts immediately after this one requests its connection.
+			// a transaction that the caller starts immediately after this one runs its executor.
 			// A listener error must never become an unhandled rejection, so every listener promise gets a catch that cannot throw
 			const reportListenerError = (error: unknown) => {
 				try {

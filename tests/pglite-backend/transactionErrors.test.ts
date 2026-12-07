@@ -48,13 +48,16 @@ describe('PGLite: transaction errors', () => {
 		}));
 	});
 
-	it('rejects a query that starts after the rollback started', async () => {
-		const driver = new PgLiteDriver({ type: 'pglite' });
-		const transaction = await driver.startTransaction();
-		await transaction.query('create table closed_transaction_test (id bigint primary key);', []);
+	it('runs a query that waits for the PGlite transaction when the rollback starts, inside the transaction', async () => {
+		const { db } = await setup();
+		const driver = (db as unknown as { driver: PgLiteDriver }).driver;
 
-		const rollback = transaction.rollback();
-		await expect(transaction.query('insert into closed_transaction_test (id) values (1);', [])).rejects.toThrow('ORM-1000');
-		await rollback;
+		const transaction = await driver.startTransaction();
+		const waitingQuery = transaction.query('insert into transaction_test (id) values (1);', []);
+		await transaction.rollback();
+		await waitingQuery;
+
+		const rows = await db.inTransaction(({ nativeQuery }) => nativeQuery(sql`select * from transaction_test;`));
+		expect(rows).toEqual([]);
 	});
 });
