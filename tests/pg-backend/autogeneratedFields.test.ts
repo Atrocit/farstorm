@@ -59,4 +59,19 @@ describe('Postgres: findOne', () => {
 		});
 		await cleanup();
 	});
+
+	it('should use the column default for rows without a value when other rows in the batch have one', async () => {
+		const { db, cleanup } = await setup();
+		await db.inTransaction(async ({ saveMany }) => {
+			const saved = await saveMany('TodoItem', [
+				{ description: 'a', createdAt: new Date(0) },
+				{ description: 'b' },
+			]);
+
+			expect(saved[0].createdAt).toEqual(new Date(0));
+			expect(saved[1].createdAt).toBeInstanceOf(Date);
+			expect(saved[1].createdAt.getTime()).toBeGreaterThan(0);
+		});
+		await cleanup();
+	});
 });
