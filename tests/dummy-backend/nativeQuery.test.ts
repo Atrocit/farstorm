@@ -90,4 +90,45 @@ describe('Dummy backend: nativeQuery', () => {
 			expect(await findManyAndCount('Item')).toEqual({ results: [], total: 0 });
 		});
 	});
+
+	it('findManyAndCount runs a count query when the page is empty', async () => {
+		runQuery.mockReset();
+		runQuery.mockImplementation(async (query: string) => ({
+			rows: query.startsWith('select count') ? [ { amount: 5 } ] : [],
+		}));
+
+		await db.inTransaction(async ({ findManyAndCount }) => {
+			expect(await findManyAndCount('Item', { where: sql`name = ${'x'}` })).toEqual({ results: [], total: 5 });
+		});
+		expect(runQuery).toHaveBeenCalledTimes(2);
+	});
+
+	it('findManyAndCount uses the query results in the same order as before', async () => {
+		runQuery.mockReset();
+		runQuery
+			.mockResolvedValueOnce({ rows: [] })
+			.mockResolvedValueOnce({ rows: [ { amount: 4 } ] })
+			.mockResolvedValueOnce({ rows: [ { id: '9', name: 'ninth' } ] });
+
+		await db.inTransaction(async ({ findManyAndCount, findMany }) => {
+			expect(await findManyAndCount('Item')).toEqual({ results: [], total: 4 });
+			expect((await findMany('Item')).map(item => item.id)).toEqual([ '9' ]);
+		});
+	});
+
+	it('findManyAndCount runs a count query when the rows have no total column', async () => {
+		runQuery.mockReset();
+		const queries: string[] = [];
+		runQuery.mockImplementation(async (query: string) => {
+			queries.push(query);
+			return { rows: query.startsWith('select count') ? [ { amount: 7 } ] : [ { id: '1', name: 'first' } ] };
+		});
+
+		await db.inTransaction(async ({ findManyAndCount }) => {
+			const result = await findManyAndCount('Item');
+			expect(result.results.map(item => ({ id: item.id, name: item.name }))).toEqual([ { id: '1', name: 'first' } ]);
+			expect(result.total).toBe(7);
+		});
+		expect(queries).toHaveLength(2);
+	});
 });
