@@ -1,8 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { Pool } from 'pg';
 import { Farstorm, sql } from '../../src/main.js';
 
 describe('Postgres: connection acquisition', () => {
+	// The test files share one process, and a pool keeps an idle connection open. Close each pool, so that
+	// these tests do not use up the connection limit of the database for the test files that follow.
+	const pools: Pool[] = [];
+	afterEach(async () => {
+		await Promise.all(pools.splice(0).map(pool => pool.end()));
+	});
+
 	async function setup(poolSize: number) {
 		const db = new Farstorm({
 			type: 'postgresql',
@@ -16,6 +23,7 @@ describe('Postgres: connection acquisition', () => {
 			poolSize,
 		}, {});
 		const pool = (db as unknown as { driver: { pool: Pool } }).driver.pool;
+		pools.push(pool);
 
 		await db.inTransaction(async ({ nativeQuery }) => {
 			await nativeQuery(sql`drop table if exists connection_test;`);
