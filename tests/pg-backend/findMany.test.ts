@@ -4,8 +4,10 @@ import { defineEntity, defineField, defineIdField } from '../../src/entities/Bas
 import { hideRelations } from '../testHelpers';
 
 describe('Postgres: findMany', () => {
-	async function setup() {
-		const db = new Farstorm({
+	// One instance for all tests: Farstorm cannot close its connection pool, and the pool keeps a connection open.
+	// A new instance per test would use up the connections of the test database.
+	function createDb() {
+		return new Farstorm({
 			type: 'postgresql',
 			host: process.env['DB_HOST'] ?? 'localhost',
 			port: Number(process.env['DB_PORT'] ?? '5432'),
@@ -37,8 +39,14 @@ describe('Postgres: findMany', () => {
 				},
 			}),
 		});
+	}
+	let sharedDb: ReturnType<typeof createDb> | undefined;
 
-		await db!.inTransaction(async ({ nativeQuery }) => {
+	async function setup() {
+		sharedDb ??= createDb();
+		const db = sharedDb;
+
+		await db.inTransaction(async ({ nativeQuery }) => {
 			await nativeQuery(sql`begin;`);
 			await nativeQuery(sql`drop table if exists "event", "user" cascade;`);
 
