@@ -1,6 +1,6 @@
 import format from 'pg-format';
 import { ChangeTracker } from './transaction/ChangeTracker.js';
-import { Driver } from './drivers/Driver.js';
+import { Driver, PGLITE_MAX_BIND_PARAMETERS } from './drivers/Driver.js';
 import { ConnectionDetails as DummyConnectionDetails, DummyDriver } from './drivers/dummy.js';
 import type { ConnectionDetails as PgLiteConnectionDetails } from './drivers/pglite.js';
 import { ConnectionDetails as PgConnectionDetails, PostgresqlDriver } from './drivers/postgresql.js';
@@ -9,6 +9,7 @@ import { EntityCache } from './transaction/EntityCache.js';
 import { OrmError } from './errors/OrmError.js';
 import { SchemaValidationError } from './errors/SchemaValidationError.js';
 import EventEmitter from './helpers/MyEventEmitter.js';
+import { scheduleMacrotask } from './helpers/macrotask.js';
 import { mergeSql, sql, SqlStatement } from './helpers/sql.js';
 import { RelationCache } from './transaction/RelationCache.js';
 import { BaseEntityDefinitions } from './types/BaseEntityDefinitions.js';
@@ -52,11 +53,16 @@ const rowLockWaitSql: Record<RowLockWait, string> = {
 	skipLocked: 'skip locked',
 };
 
-type FindOneOptions = { lock?: RowLockOptions };
+export type FindOneOptions = { lock?: RowLockOptions };
+
+// Appends all items to the target array. Unlike target.push(...items), this does not overflow the call stack for large arrays.
+function appendAll<T>(target: T[], items: T[]) {
+	for (let i = 0; i < items.length; i++) target.push(items[i]);
+}
 
 // Describes the options for the findMany function
 // Makes sure that you cannot set an offset/limit without also specifying an orderBy
-type FindManyOptions<ED extends BaseEntityDefinitions, E extends EntityDefinition<ED>> = { where?: WhereClause<ED, E>, orderBy?: OrderByClause<ED, E>, lock?: RowLockOptions } | { where?: WhereClause<ED, E>, orderBy: OrderByClause<ED, E>, lock?: RowLockOptions, offset: Offset, limit: Limit };
+export type FindManyOptions<ED extends BaseEntityDefinitions, E extends EntityDefinition<ED>> = { where?: WhereClause<ED, E>, orderBy?: OrderByClause<ED, E>, lock?: RowLockOptions } | { where?: WhereClause<ED, E>, orderBy: OrderByClause<ED, E>, lock?: RowLockOptions, offset: Offset, limit: Limit };
 
 function whereClauseToSql<ED extends BaseEntityDefinitions, E extends EntityDefinition<ED>>(whereClause: WhereClause<ED, E>): SqlStatement {
 	return whereClause; // this function will become more complicated later on
@@ -107,7 +113,7 @@ type TransactionControls = {
 	rollback: () => Promise<void>,
 };
 
-type DbFunctions<ED extends BaseEntityDefinitions> = {
+export type DbFunctions<ED extends BaseEntityDefinitions> = {
 	findOne: <N extends EntityName<ED>>(entityName: N, id: string, options?: FindOneOptions) => Promise<OutputTypeByName<ED>[N]>,
 	findOneOrNull: <N extends EntityName<ED>>(entityName: N, id: string) => Promise<OutputTypeByName<ED>[N] | null>,
 	findByIds: <N extends EntityName<ED>>(entityName: N, ids: string[]) => Promise<OutputTypeByName<ED>[N][]>,
@@ -123,16 +129,16 @@ type DbFunctions<ED extends BaseEntityDefinitions> = {
 	readonly transactionStatistics: QueryStats,
 };
 
-type TransactionalEventListener<ED extends BaseEntityDefinitions> = (changes: ChangeTracker<EntityName<ED>>, dbFunctions: DbFunctions<ED>) => Promise<void>;
-type NonTransactionalEventListener<ED extends BaseEntityDefinitions> = (changes: ChangeTracker<EntityName<ED>>, transactionConfig: TransactionConfig<ED>) => Promise<void>;
-type TransactionConfig<ED extends BaseEntityDefinitions> = {
+export type TransactionalEventListener<ED extends BaseEntityDefinitions> = (changes: ChangeTracker<EntityName<ED>>, dbFunctions: DbFunctions<ED>) => Promise<void>;
+export type NonTransactionalEventListener<ED extends BaseEntityDefinitions> = (changes: ChangeTracker<EntityName<ED>>, transactionConfig: TransactionConfig<ED>) => Promise<void>;
+export type TransactionConfig<ED extends BaseEntityDefinitions> = {
 	beforeCommitListeners?: TransactionalEventListener<ED>[],
 	afterCommitListeners?: TransactionalEventListener<ED>[], // deprecated, use the non transactional version instead and manually control transaction semantics
 	afterCommitListenersNonTransactional?: NonTransactionalEventListener<ED>[],
 	auditMetadata?: any,	// will be persisted as metadata along side any audit logs, must be serializable to JSON
 };
 
-type ConnectionDetails = PgConnectionDetails | PgLiteConnectionDetails | DummyConnectionDetails;
+export type ConnectionDetails = PgConnectionDetails | PgLiteConnectionDetails | DummyConnectionDetails;
 
 export type SchemaValidationResult =
 	{
@@ -159,6 +165,7 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 			this.driver = new (class LazyPgLiteDriver extends EventEmitter {
 				private real: any | null = null;
 				private cd: PgLiteConnectionDetails;
+				readonly maxBindParameters = PGLITE_MAX_BIND_PARAMETERS;
 				constructor(cd: PgLiteConnectionDetails) {
 					super();
 					this.cd = cd;
@@ -846,30 +853,65 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 			const entitiesToUpdate = rawEntities.filter(e => e['id'] != null && Object.keys(e).some(field => field != 'id'));
 			const entitiesToRefresh = rawEntities.filter(e => e['id'] != null && Object.keys(e).every(field => field == 'id'));
 
+			// The result is returned in input order. Each slot holds the row of the entity at that position in the input.
+			type RawEntity = typeof rawEntities[number];
+			type RawRow = RawSqlType<ED, EntityByName<ED, N>>;
+			const inputIndexByEntity = new Map(rawEntities.map((e, index) => [ e, index ]));
+			const rowsInInputOrder = new Array<RawRow | undefined>(rawEntities.length);
+			const unmatchedRows: RawRow[] = [];
+			const putRowsInInputOrder = (writtenEntities: RawEntity[], resultRows: RawRow[]) => {
+				// Each statement returns one row in statement order, so the rows align with the entities
+				if (resultRows.length == writtenEntities.length) {
+					writtenEntities.forEach((e, i) => { rowsInInputOrder[inputIndexByEntity.get(e)!] = resultRows[i]; });
+					return;
+				}
+
+				// A statement can return no row, for example an update of an ID that does not exist. Match the rows in sequence by ID.
+				let rowIndex = 0;
+				for (const e of writtenEntities) {
+					if (rowIndex < resultRows.length && e['id'] != null && String(resultRows[rowIndex]['id']) == String(e['id'])) {
+						rowsInInputOrder[inputIndexByEntity.get(e)!] = resultRows[rowIndex];
+						rowIndex++;
+					}
+				}
+
+				// Do not drop a row that we cannot match to an entity. Return it after the matched rows.
+				appendAll(unmatchedRows, resultRows.slice(rowIndex));
+			};
+
 			// Insert new entities
-			const rows = [];
 			if (entitiesToInsert.length > 0) {
 				// Generate field names to insert, leaving out fields that are nullable on input and are null for the entire batch
 				const rawFields = Object.keys(entitiesToInsert[0])
 					.filter(rawFieldName => entityDefinition.fields[snakeCaseToCamelCase(rawFieldName)] == null || !isNullable(entityDefinition.fields[snakeCaseToCamelCase(rawFieldName)].nullableOnInput) || entitiesToInsert.some(e => e[rawFieldName] != null));
 
-				let insertResult;
+				let insertResult: any[];
 				if (rawFields.length > 0) {
-					// Generate values to insert
-					let paramCounter = 0;
-					const valuesSqlString = entitiesToInsert.map(_ => {
-						const params = [];
-						for (let i = 0; i < rawFields.length; i++) {
-							paramCounter++;
-							params.push(`$${paramCounter}`);
-						}
-						return '(' + params.join(',') + ')';
-					}).join(', ');
-					const rawValues = entitiesToInsert.flatMap(e => rawFields.map(f => e[f] ?? null));
+					// The database accepts a limited number of bind parameters in one statement.
+					// Split the insert into chunks that stay within this limit. All chunks run in the same transaction, in input order.
+					const rowsPerChunk = Math.max(1, Math.floor(this.driver.maxBindParameters / rawFields.length));
+					const columnsSql = rawFields.map(f => format(`%I`, f)).join(', ');
 
-					const insertQuery = `insert into "${tableName}" (${rawFields.map(f => format(`%I`, f)).join(', ')}) values ${valuesSqlString} returning *`;
-					if (this.auditLoggingEnabled && entityDefinition.auditLogging == 'ENABLED') {
-						const auditWrappedInsertQuery = `
+					insertResult = [];
+					for (let chunkStart = 0; chunkStart < entitiesToInsert.length; chunkStart += rowsPerChunk) {
+						const chunk = entitiesToInsert.length <= rowsPerChunk ? entitiesToInsert : entitiesToInsert.slice(chunkStart, chunkStart + rowsPerChunk);
+
+						// Generate values to insert
+						let paramCounter = 0;
+						const valuesSqlString = chunk.map(_ => {
+							const params = [];
+							for (let i = 0; i < rawFields.length; i++) {
+								paramCounter++;
+								params.push(`$${paramCounter}`);
+							}
+							return '(' + params.join(',') + ')';
+						}).join(', ');
+						const rawValues = chunk.flatMap(e => rawFields.map(f => e[f] ?? null));
+
+						const insertQuery = `insert into "${tableName}" (${columnsSql}) values ${valuesSqlString} returning *`;
+						let chunkResult;
+						if (this.auditLoggingEnabled && entityDefinition.auditLogging == 'ENABLED') {
+							const auditWrappedInsertQuery = `
 							with inserted_rows as (
 								${insertQuery}
 							), audit_log_insertions as (
@@ -888,11 +930,16 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 							)
 							select * from inserted_rows;
 						`;
-						insertResult = await nativeQuery({ sql: auditWrappedInsertQuery, params: rawValues });
-						rows.push(...insertResult);
-					} else {
-						insertResult = await nativeQuery({ sql: insertQuery, params: rawValues });
-						rows.push(...insertResult);
+							chunkResult = await nativeQuery({ sql: auditWrappedInsertQuery, params: rawValues });
+						} else {
+							chunkResult = await nativeQuery({ sql: insertQuery, params: rawValues });
+						}
+
+						if (chunk === entitiesToInsert) {
+							insertResult = chunkResult;
+						} else {
+							appendAll(insertResult, chunkResult);
+						}
 					}
 				} else {
 					const insertQuery = `insert into "${tableName}" default values returning *`;
@@ -919,8 +966,10 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 						`;
 					});
 					insertResult = await nativeQuery({ sql: insertQueries.join('; '), params: [] });
-					rows.push(...insertResult);
 				}
+
+				// PostgreSQL returns the rows of a multi-row insert in the order of its values list
+				putRowsInInputOrder(entitiesToInsert, insertResult);
 
 				// Update the list of changes
 				changedEntities.addInsertedEntities(entityName, insertResult.map(r => r.id));
@@ -985,7 +1034,7 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 
 				// Execute all the updates in batch
 				const updateResult = await nativeQuery({ sql: updateQueries.map(q => q.sql).join('; '), params: [] });
-				rows.push(...updateResult);
+				putRowsInInputOrder(entitiesToUpdate, updateResult);
 
 				// Update the list of changes
 				changedEntities.addUpdatedEntities(entityName, updateResult.map(r => r.id));
@@ -1002,10 +1051,12 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 				const refreshedRows = await nativeQuery({ sql: `select * from "${tableName}" where "id" = any($1)`, params: [ ids ] });
 				const refreshedRowsById = Object.fromEntries(refreshedRows.map(row => [ row.id, row ]));
 				const orderedRows = ids.map(id => refreshedRowsById[id]).filter(row => row != null);
-				rows.push(...orderedRows);
+				entitiesToRefresh.forEach(e => { rowsInInputOrder[inputIndexByEntity.get(e)!] = refreshedRowsById[e['id']]; });
 				updateCacheWithNewEntities(entityName, orderedRows);
 			}
 
+			// Entities without a row (for example an ID that does not exist) are left out, as before
+			const rows = [ ...rowsInInputOrder.filter((row): row is RawRow => row != null), ...unmatchedRows ];
 			return rows.map(row => createOutputTypeFromRawSqlType(entityName, row)) as OutputTypeByName<ED>[N][];
 		};
 
@@ -1043,13 +1094,13 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 									now(),
 									txid_current(),
 									'${tableName}',
-									deleted_rows.id,
+									deleted_row.id,
 									'DELETE',
-									(select jsonb_object_agg(old.key, jsonb_build_object('old', old_value, 'new', null)) as changed_fields 
-										from deleted_rows, jsonb_each(to_jsonb(deleted_rows)) as old(key, old_value)
+									(select jsonb_object_agg(old.key, jsonb_build_object('old', old.old_value, 'new', null)) as changed_fields
+										from jsonb_each(to_jsonb(deleted_row)) as old(key, old_value)
 									),
 									${format(`%L`, JSON.stringify(auditMetadata))}
-								from deleted_rows
+								from deleted_rows as deleted_row
 						)
 						select * from deleted_rows;
 					`,
@@ -1115,19 +1166,31 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 			transactionControls = null;
 
 			// Run the afterCommit event listeners
-			// This should run after the current function completes though, hence the setTimeout()
-			setTimeout(() => {
+			// This should run after the current function completes though, hence the later macrotask
+			// The drivers use the same mechanism when a transaction starts. Thus these listeners start before
+			// a transaction that the caller starts immediately after this one requests its connection.
+			// A listener error must never become an unhandled rejection, so every listener promise gets a catch that cannot throw
+			const reportListenerError = (error: unknown) => {
+				try {
+					this.emit('error', { message: 'Uncaught error in afterCommit listener', error });
+				} catch (emitError) {
+					// Without an 'error' listener, emit() throws. There is nobody to report the error to, so we ignore it
+				}
+			};
+			scheduleMacrotask(() => {
 				(transactionConfig?.afterCommitListeners ?? []).forEach(listener => {
+					// The listener error must reach inTransaction, so that it rolls back the listener's transaction
 					this.inTransaction(
-						(dbFunc) => listener(changedEntities, dbFunc).catch(e => this.emit('error', { message: 'Uncaught error in afterCommit listener', error: e })),
+						(dbFunc) => listener(changedEntities, dbFunc),
 						{ ...transactionConfig, afterCommitListeners: [] },
-					);
+					).catch(reportListenerError);
 				});
 
 				(transactionConfig?.afterCommitListenersNonTransactional ?? []).forEach(listener => {
-					listener(changedEntities, transactionConfig ?? {}).catch(e => this.emit('error', { message: 'Uncaught error in afterCommit listener', error: e }));
+					// The async wrapper also catches a listener that throws synchronously
+					(async () => listener(changedEntities, transactionConfig ?? {}))().catch(reportListenerError);
 				});
-			}, 0);
+			});
 
 			return passthroughReturnType;
 		} catch (e) {
@@ -1154,8 +1217,11 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 
 export { ChangeTracker } from './transaction/ChangeTracker.js';
 export { type AuditLogging, defineAutogeneratedField, defineCustomField, defineEntity, defineField, defineIdField, defineReadonlyField } from './entities/BaseEntity.js';
-export { sql } from './helpers/sql.js';
+export { sql, type SqlStatement } from './helpers/sql.js';
 export { unwrap, unwrapAll } from './helpers/unwrap.js';
 export { InputType } from './types/InputType.js';
 export { OutputType } from './types/OutputType.js';
 export { RawSqlType } from './types/RawSqlType.js';
+export { OrmError } from './errors/OrmError.js';
+export { SchemaValidationError } from './errors/SchemaValidationError.js';
+export { type BaseEntityDefinitions } from './types/BaseEntityDefinitions.js';

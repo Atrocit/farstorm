@@ -1,4 +1,4 @@
-import { Driver } from './Driver.js';
+import { Driver, POSTGRESQL_MAX_BIND_PARAMETERS } from './Driver.js';
 import EventEmitter from '../helpers/MyEventEmitter.js';
 
 export type ConnectionDetails = {
@@ -8,6 +8,7 @@ export type ConnectionDetails = {
 
 export class DummyDriver extends EventEmitter implements Driver {
 	private readonly connectionDetails: ConnectionDetails;
+	readonly maxBindParameters = POSTGRESQL_MAX_BIND_PARAMETERS;
 
 	constructor(connectionDetails: ConnectionDetails) {
 		super();
