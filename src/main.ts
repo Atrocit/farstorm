@@ -1175,7 +1175,7 @@ export class Farstorm<const ED extends BaseEntityDefinitions> extends EventEmitt
 			// Run the afterCommit event listeners
 			// This should run after the current function completes though, hence the later macrotask
 			// The drivers use the same mechanism when a transaction starts. Thus these listeners start before
-			// a transaction that the caller starts immediately after this one requests its connection.
+			// a transaction that the caller starts immediately after this one runs its executor.
 			// A listener error must never become an unhandled rejection, so every listener promise gets a catch that cannot throw
 			const reportListenerError = (error: unknown) => {
 				try {

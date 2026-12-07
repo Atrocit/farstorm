@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PostgresqlDriver } from '../../src/drivers/postgresql.js';
 import { Farstorm, sql } from '../../src/main.js';
+import { drainMicrotasks } from '../testHelpers.js';
 
 const connectionDetails = {
 	type: 'postgresql' as const,
@@ -29,7 +30,7 @@ describe('PostgreSQL driver', () => {
 		expect(pool.options.ssl).toEqual({ rejectUnauthorized: false });
 	});
 
-	it('retries connection acquisition and starts a read-only transaction on the first query', async () => {
+	it('acquires the connection with retries and starts a read-only transaction on the first query', async () => {
 		const driver = new PostgresqlDriver(connectionDetails);
 		const query = vi.fn().mockResolvedValue({ rows: [] });
 		const release = vi.fn();
@@ -40,10 +41,11 @@ describe('PostgreSQL driver', () => {
 
 		const transaction = await driver.startTransaction({ readOnly: true });
 
-		expect(connect).toHaveBeenCalledTimes(2);
+		expect(connect).not.toHaveBeenCalled();
 		expect(query).not.toHaveBeenCalled();
 
 		await transaction.query('select 1', []);
+		expect(connect).toHaveBeenCalledTimes(2);
 		expect(query.mock.calls).toEqual([
 			[ 'begin; set transaction read only;' ],
 			[ 'select 1', [] ],
@@ -54,26 +56,38 @@ describe('PostgreSQL driver', () => {
 		expect(release).toHaveBeenCalledOnce();
 	});
 
-	it('sends no begin and no commit when a transaction runs no query', async () => {
+	it('takes no connection and sends no SQL when a transaction runs no query', async () => {
 		const driver = new PostgresqlDriver(connectionDetails);
-		const { query, release } = mockPool(driver);
+		const { query, release, connect } = mockPool(driver);
 
 		const transaction = await driver.startTransaction();
 		await transaction.commit();
 
+		expect(connect).not.toHaveBeenCalled();
 		expect(query).not.toHaveBeenCalled();
-		expect(release).toHaveBeenCalledOnce();
+		expect(release).not.toHaveBeenCalled();
 	});
 
-	it('sends no begin and no rollback when a transaction that ran no query rolls back', async () => {
+	it('takes no connection and sends no SQL when a transaction that ran no query rolls back', async () => {
 		const driver = new PostgresqlDriver(connectionDetails);
-		const { query, release } = mockPool(driver);
+		const { query, release, connect } = mockPool(driver);
 
 		const transaction = await driver.startTransaction();
 		await transaction.rollback();
 
+		expect(connect).not.toHaveBeenCalled();
 		expect(query).not.toHaveBeenCalled();
-		expect(release).toHaveBeenCalledOnce();
+		expect(release).not.toHaveBeenCalled();
+	});
+
+	it('takes no connection for an inTransaction call that runs no query', async () => {
+		const db = new Farstorm(connectionDetails, {});
+		const { query, connect } = mockPool((db as unknown as { driver: PostgresqlDriver }).driver);
+
+		await expect(db.inTransaction(async () => 'result')).resolves.toBe('result');
+
+		expect(connect).not.toHaveBeenCalled();
+		expect(query).not.toHaveBeenCalled();
 	});
 
 	it('sends begin before the first query and commit at the end', async () => {
@@ -94,7 +108,7 @@ describe('PostgreSQL driver', () => {
 		expect(release).toHaveBeenCalledOnce();
 	});
 
-	it('shares one begin between concurrent first queries', async () => {
+	it('shares one connection and one begin between concurrent first queries', async () => {
 		const driver = new PostgresqlDriver(connectionDetails);
 		let finishBegin: () => void = () => {};
 		const query = vi.fn((sqlQuery: string) => {
@@ -103,12 +117,24 @@ describe('PostgreSQL driver', () => {
 			});
 			return Promise.resolve({ rows: [ { sqlQuery } ] });
 		});
-		mockPool(driver, query);
+		const { connect, release } = mockPool(driver, query);
+		let giveConnection: () => void = () => {};
+		connect.mockImplementation(() => new Promise((resolve) => {
+			giveConnection = () => resolve({ query, release });
+		}));
 
 		const transaction = await driver.startTransaction();
 		const first = transaction.query('select 1', []);
 		const second = transaction.query('select 2', []);
-		await new Promise(resolve => setTimeout(resolve, 0));
+		await drainMicrotasks();
+		expect(connect).toHaveBeenCalledOnce();
+		expect(query).not.toHaveBeenCalled();
+
+		giveConnection();
+		await new Promise((resolve) => {
+			setTimeout(resolve, 0);
+		});
+		expect(connect).toHaveBeenCalledOnce();
 		expect(query.mock.calls).toEqual([ [ 'begin;' ] ]);
 
 		finishBegin();
@@ -166,35 +192,145 @@ describe('PostgreSQL driver', () => {
 		expect(release).toHaveBeenCalledOnce();
 	});
 
-	it('sends no SQL for after-commit listeners that return without querying', async () => {
+	it('takes no connection and sends no SQL for after-commit listeners that return without querying', async () => {
 		const db = new Farstorm(connectionDetails, {});
 		const { query, release, connect } = mockPool((db as unknown as { driver: PostgresqlDriver }).driver);
-		const listener1 = vi.fn().mockResolvedValue(undefined);
-		const listener2 = vi.fn().mockResolvedValue(undefined);
 
-		// The main transaction and both listener transactions each release their client.
-		// Wait for the third release instead of polling, so the test does not depend on timing.
-		let releases = 0;
-		const allReleased = new Promise<void>((resolve) => {
-			release.mockImplementation(() => {
-				releases++;
-				if (releases == 3) resolve();
+		// Each listener transaction ends right after its listener returns. Spy on inTransaction to wait for that
+		// instead of polling, so the test does not depend on timing.
+		const listenerTransactions: Promise<unknown>[] = [];
+		const inTransaction = db.inTransaction.bind(db);
+		const listenerTransactionsStarted = new Promise<void>((resolve) => {
+			vi.spyOn(db, 'inTransaction').mockImplementation((executor, config) => {
+				const transaction = inTransaction(executor, config);
+				listenerTransactions.push(transaction);
+				if (listenerTransactions.length == 3) resolve();
+				return transaction;
 			});
 		});
+		const listener1 = vi.fn().mockResolvedValue(undefined);
+		const listener2 = vi.fn().mockResolvedValue(undefined);
 
 		await db.inTransaction(async ({ nativeQuery }) => {
 			await nativeQuery(sql`select 1`);
 		}, { afterCommitListeners: [ listener1, listener2 ] });
 
-		await allReleased;
-		expect(release).toHaveBeenCalledTimes(3);
+		await listenerTransactionsStarted;
+		await Promise.all(listenerTransactions);
 		expect(listener1).toHaveBeenCalledOnce();
 		expect(listener2).toHaveBeenCalledOnce();
-		expect(connect).toHaveBeenCalledTimes(3);
+		expect(connect).toHaveBeenCalledOnce();
+		expect(release).toHaveBeenCalledOnce();
 		expect(query.mock.calls).toEqual([
 			[ 'begin;' ],
 			[ 'select 1', [] ],
 			[ 'commit' ],
 		]);
+	});
+	it('rolls back by waiting for a connection that a query still waits for, and then releases it', async () => {
+		const driver = new PostgresqlDriver(connectionDetails);
+		const { query, release, connect } = mockPool(driver);
+		let giveConnection: () => void = () => {};
+		connect.mockImplementation(() => new Promise((resolve) => {
+			giveConnection = () => resolve({ query, release });
+		}));
+
+		const transaction = await driver.startTransaction();
+		const pendingQuery = transaction.query('select 1', []);
+		let rolledBack = false;
+		const rollback = transaction.rollback().then(() => {
+			rolledBack = true;
+		});
+		await drainMicrotasks();
+		expect(rolledBack).toBe(false);
+		expect(release).not.toHaveBeenCalled();
+
+		giveConnection();
+		await rollback;
+		await pendingQuery;
+		expect(query.mock.calls).toEqual([
+			[ 'begin;' ],
+			[ 'select 1', [] ],
+			[ 'rollback' ],
+		]);
+		expect(release).toHaveBeenCalledOnce();
+	});
+
+	it('rejects a query after the transaction ended, without taking a connection', async () => {
+		const driver = new PostgresqlDriver(connectionDetails);
+		const { connect } = mockPool(driver);
+
+		const committed = await driver.startTransaction();
+		await committed.commit();
+		await expect(committed.query('select 1', [])).rejects.toThrow('already been committed or rolled back');
+
+		const rolledBack = await driver.startTransaction();
+		await rolledBack.rollback();
+		await expect(rolledBack.query('select 1', [])).rejects.toThrow('already been committed or rolled back');
+
+		expect(connect).not.toHaveBeenCalled();
+	});
+
+	describe('when no connection can be acquired', () => {
+		afterEach(() => {
+			// Remove the 30-second timer of the connection timeout, which would otherwise end the test process
+			vi.clearAllTimers();
+			vi.useRealTimers();
+		});
+
+		// Gives a Farstorm instance whose pool never gives a connection. The fake timers skip the waits between the retries.
+		function setup() {
+			vi.useFakeTimers({ toFake: [ 'setTimeout', 'clearTimeout' ] });
+			const db = new Farstorm(connectionDetails, {});
+			const connectionError = new Error('connection refused');
+			const { query, release, connect } = mockPool((db as unknown as { driver: PostgresqlDriver }).driver);
+			connect.mockRejectedValue(connectionError);
+			const errorListener = vi.fn();
+			db.on('error', errorListener);
+			return { db, connectionError, query, release, connect, errorListener };
+		}
+
+		// Runs the transaction and lets the timers of all retries expire, but not the 30-second connection timeout
+		async function run<T>(transaction: Promise<T>) {
+			const settled = transaction.then(
+				(value) => ({ value }),
+				(error: unknown) => ({ error }),
+			);
+			await vi.advanceTimersByTimeAsync(10_000);
+			return settled;
+		}
+
+		it('runs the executor, rejects the first query, and ends the transaction without SQL', async () => {
+			const { db, connectionError, query, release, connect, errorListener } = setup();
+			const executorStarted = vi.fn();
+
+			const result = await run(db.inTransaction(async ({ nativeQuery }) => {
+				executorStarted();
+				await nativeQuery(sql`select 1`);
+			}));
+
+			expect(result).toEqual({ error: connectionError });
+			expect(executorStarted).toHaveBeenCalledOnce();
+			expect(connect).toHaveBeenCalledTimes(10);
+			expect(query).not.toHaveBeenCalled();
+			expect(release).not.toHaveBeenCalled();
+			expect(errorListener).toHaveBeenCalledWith(expect.objectContaining({ message: 'Error in transaction', error: connectionError }));
+		});
+
+		it('rejects the transaction even when the executor catches the query error', async () => {
+			const { db, connectionError, query, release, connect } = setup();
+
+			const result = await run(db.inTransaction(async ({ nativeQuery }) => {
+				await nativeQuery(sql`select 1`).catch(() => undefined);
+				await nativeQuery(sql`select 2`).catch(() => undefined);
+				return 'result';
+			}));
+
+			// The second query and the commit get the error of the first acquisition, without trying again
+			expect(result).toEqual({ error: connectionError });
+			expect(connect).toHaveBeenCalledTimes(10);
+			expect(query).not.toHaveBeenCalled();
+			expect(release).not.toHaveBeenCalled();
+		});
 	});
 });

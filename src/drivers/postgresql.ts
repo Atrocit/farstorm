@@ -1,4 +1,4 @@
-import { Pool, types } from 'pg';
+import { Pool, type PoolClient, types } from 'pg';
 import { Driver, POSTGRESQL_MAX_BIND_PARAMETERS, TransactionControls } from './Driver.js';
 import EventEmitter from '../helpers/MyEventEmitter.js';
 import { nextMacrotask } from '../helpers/macrotask.js';
@@ -60,62 +60,43 @@ export class PostgresqlDriver extends EventEmitter implements Driver {
 	async startTransaction(options?: { readOnly?: boolean }): Promise<TransactionControls> {
 		const self = this;
 
-		// Wait for a later macrotask before this transaction requests its connection. This gives these guarantees:
+		// Wait for a later macrotask before the transaction starts. This gives these guarantees:
 		//  - Synchronous code, promise chains and process.nextTick callbacks that are pending now finish first,
-		//    so a connection that they release is free before this transaction asks for one
+		//    so a connection that they release is free before this transaction can ask for one
 		//  - A loop that only starts transactions cannot keep the event loop busy, timers and I/O callbacks get a turn
-		//  - Transactions request their connection in the order in which they start
+		//  - Transactions start, and so run their executors, in the order in which they are started
 		await nextMacrotask();
 
-		// This checks and makes sure to warn/error if we cannot connect to the database in a reasonable time frame
-		const connectionTimeout = 30;
-		const connectionTimeoutListener = setTimeout(() => {
-			if (!this.successfullyConnected) {
-				this.emit('error', { message: `Connection timeout while trying to connect to database on initial connection, exiting...` });
-				process.exit(1);
-			} else {
-				this.emit('warning', { message: `Acquiring database connection took more than ${connectionTimeout} seconds, check if the pool size is sufficient for the work load.` });
-			}
-		}, connectionTimeout * 1000);
-
-		// Request the connection
-		const reconnectionAttempts = 10;
-		const timeoutFirstRetryMs = 10;
-		const client = await (async () => {
-			let lastError: any;
-			for (let i = 0; i < reconnectionAttempts; i++) {
-				try {
-					return await this.pool.connect();
-				} catch (e: any) {
-					lastError = e;
-					await new Promise(resolve => setTimeout(resolve, Math.pow(i, 2) * timeoutFirstRetryMs));
-				}
-			}
-			throw lastError;
-		})();
-		clearTimeout(connectionTimeoutListener);
-		this.successfullyConnected = true;
-
-		// Send `begin` right before the first query instead of now, so a transaction that never queries
-		// costs no round trips. Queries that start before `begin` finishes share this one promise.
+		// Acquire the connection and send `begin` right before the first query instead of now, so a transaction
+		// that never queries takes no connection from the pool and costs no round trips. A transaction that does
+		// work outside the database before its first query does not hold a connection during that work.
+		// Queries that start before the connection is acquired and `begin` finishes share this one promise.
 		const beginQuery = (options?.readOnly ?? false) ? 'begin; set transaction read only;' : 'begin;';
-		let beginPromise: Promise<void> | null = null;
+		let client: PoolClient | null = null;
+		let beginPromise: Promise<PoolClient> | null = null;
+		let finished = false;
 		const begin = () => {
-			beginPromise ??= client.query(beginQuery).then(
-				() => undefined,
-				(e) => {
+			beginPromise ??= (async () => {
+				// A failed acquisition rejects the query; there is no client to release
+				client = await self.acquireClient();
+				const acquiredClient = client;
+				try {
+					await acquiredClient.query(beginQuery);
+				} catch (e) {
 					self.emit('error', {
 						message: 'Detected query error',
 						error: e,
 						query: beginQuery,
 					});
 					throw e;
-				},
-			);
+				}
+				return acquiredClient;
+			})();
 			return beginPromise;
 		};
 
-		// True once `begin` succeeded, so `rollback` knows whether there is a transaction to end
+		// True once `begin` succeeded, so `rollback` knows whether there is a transaction to end.
+		// This also waits for a connection that is still being acquired, so `rollback` can release it.
 		const hasBegun = async () => {
 			if (beginPromise == null) return false;
 			try {
@@ -128,9 +109,11 @@ export class PostgresqlDriver extends EventEmitter implements Driver {
 
 		return {
 			async query(query: string, params: any[]) {
-				await begin();
+				// Without this check, a query after the end of the transaction would acquire a connection that nothing releases
+				if (finished) throw new Error('Cannot run a query in a transaction that has already been committed or rolled back');
+				const transactionClient = await begin();
 				try {
-					const result = await client.query(query, params);
+					const result = await transactionClient.query(query, params);
 					if (Array.isArray(result)) {
 						return { rows: [].concat(...result.map(r => r.rows)) };
 					} else {
@@ -146,17 +129,52 @@ export class PostgresqlDriver extends EventEmitter implements Driver {
 				}
 			},
 			async commit() {
-				if (beginPromise != null) {
-					// A failed `begin` rejects here without releasing the client, like a failed `commit`; the rollback that follows releases it
-					await beginPromise;
-					await client.query('commit');
-				}
-				client.release();
+				finished = true;
+				if (beginPromise == null) return;
+				// A failed acquisition or `begin` rejects here, like a failed `commit`. After a failed `begin`, this does not
+				// release the client; the rollback that follows releases it.
+				const transactionClient = await beginPromise;
+				await transactionClient.query('commit');
+				transactionClient.release();
 			},
 			async rollback() {
-				if (await hasBegun()) await client.query('rollback');
+				finished = true;
+				const begun = await hasBegun();
+				if (client == null) return;
+				if (begun) await client.query('rollback');
 				client.release();
 			},
 		};
+	}
+
+	// Acquires a connection from the pool, with retries, and warns or exits when this takes too long
+	private async acquireClient(): Promise<PoolClient> {
+		// This checks and makes sure to warn/error if we cannot connect to the database in a reasonable time frame
+		const connectionTimeout = 30;
+		const connectionTimeoutListener = setTimeout(() => {
+			if (!this.successfullyConnected) {
+				this.emit('error', { message: `Connection timeout while trying to connect to database on initial connection, exiting...` });
+				process.exit(1);
+			} else {
+				this.emit('warning', { message: `Acquiring database connection took more than ${connectionTimeout} seconds, check if the pool size is sufficient for the work load.` });
+			}
+		}, connectionTimeout * 1000);
+
+		// Request the connection
+		const reconnectionAttempts = 10;
+		const timeoutFirstRetryMs = 10;
+		let lastError: any;
+		for (let i = 0; i < reconnectionAttempts; i++) {
+			try {
+				const client = await this.pool.connect();
+				clearTimeout(connectionTimeoutListener);
+				this.successfullyConnected = true;
+				return client;
+			} catch (e: any) {
+				lastError = e;
+				await new Promise(resolve => setTimeout(resolve, Math.pow(i, 2) * timeoutFirstRetryMs));
+			}
+		}
+		throw lastError;
 	}
 }
