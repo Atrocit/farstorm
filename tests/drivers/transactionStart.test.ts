@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { PgLiteDriver } from '../../src/drivers/pglite.js';
 import { PostgresqlDriver } from '../../src/drivers/postgresql.js';
 import type { Driver } from '../../src/drivers/Driver.js';
-import { Farstorm } from '../../src/main.js';
+import { Farstorm, sql } from '../../src/main.js';
 import { drainMicrotasks } from '../testHelpers.js';
 
 const connectionDetails = {
@@ -50,34 +50,55 @@ describe.each(drivers)('$name driver: start of a transaction', ({ create }) => {
 		vi.restoreAllMocks();
 	});
 
-	it('requests no connection before the pending promise chains and nextTick callbacks finish', async () => {
-		const { driver, requestConnection } = create();
+	it('starts after the pending promise chains and nextTick callbacks finish', async () => {
+		const { driver } = create();
+		const startedTransaction = vi.fn();
 
-		const started = driver.startTransaction();
-		expect(requestConnection).not.toHaveBeenCalled();
-
+		const started = driver.startTransaction().then((transaction) => {
+			startedTransaction();
+			return transaction;
+		});
 		await drainMicrotasks();
-		expect(requestConnection).not.toHaveBeenCalled();
+		expect(startedTransaction).not.toHaveBeenCalled();
 
 		const transaction = await started;
-		expect(requestConnection).toHaveBeenCalledOnce();
 		await transaction.commit();
 	});
 
-	it('requests the connection after callbacks that were scheduled earlier with setImmediate', async () => {
-		const { driver, requestConnection } = create();
+	it('starts after callbacks that were scheduled earlier with setImmediate', async () => {
+		const { driver } = create();
 		const earlierCallback = vi.fn();
 
 		setImmediate(earlierCallback);
 		const transaction = await driver.startTransaction();
 
 		expect(earlierCallback).toHaveBeenCalledOnce();
-		expect(earlierCallback.mock.invocationCallOrder[0]).toBeLessThan(requestConnection.mock.invocationCallOrder[0]);
 		await transaction.commit();
 	});
 
-	it('gives transactions their connection in the order in which they start', async () => {
+	it('requests the connection on the first query, not when the transaction starts', async () => {
 		const { driver, requestConnection } = create();
+
+		const transaction = await driver.startTransaction();
+		expect(requestConnection).not.toHaveBeenCalled();
+
+		await transaction.query('select 1', []);
+		await transaction.query('select 2', []);
+		expect(requestConnection).toHaveBeenCalledOnce();
+		await transaction.commit();
+	});
+
+	it('requests no connection for a transaction that runs no query', async () => {
+		const { driver, requestConnection } = create();
+
+		await (await driver.startTransaction()).commit();
+		await (await driver.startTransaction()).rollback();
+
+		expect(requestConnection).not.toHaveBeenCalled();
+	});
+
+	it('starts transactions in the order in which they are started', async () => {
+		const { driver } = create();
 		const order: number[] = [];
 
 		await Promise.all([ 0, 1, 2 ].map(async (index) => {
@@ -87,7 +108,20 @@ describe.each(drivers)('$name driver: start of a transaction', ({ create }) => {
 		}));
 
 		expect(order).toEqual([ 0, 1, 2 ]);
-		expect(requestConnection).toHaveBeenCalledTimes(3);
+	});
+
+	it('lets a transaction query while an earlier transaction that has not queried stays open', async () => {
+		const { driver, requestConnection } = create();
+
+		const earlier = await driver.startTransaction();
+		const later = await driver.startTransaction();
+		await later.query('select 1', []);
+		await later.commit();
+		expect(requestConnection).toHaveBeenCalledOnce();
+
+		await earlier.query('select 1', []);
+		await earlier.commit();
+		expect(requestConnection).toHaveBeenCalledTimes(2);
 	});
 
 	it('lets timers run when transactions start in a loop', async () => {
@@ -115,10 +149,13 @@ describe.each(drivers)('$name driver: start of a transaction', ({ create }) => {
 
 	it('sets no short timer for a transaction', async () => {
 		const { driver } = create();
-		await (await driver.startTransaction()).commit();
+		const first = await driver.startTransaction();
+		await first.query('select 1', []);
+		await first.commit();
 		const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
 
 		const transaction = await driver.startTransaction();
+		await transaction.query('select 1', []);
 		await transaction.commit();
 
 		// The PostgreSQL driver sets one long timer, which warns when the pool gives no connection in 30 seconds
@@ -151,7 +188,7 @@ describe('After-commit listeners', () => {
 		expect(listener).toHaveBeenCalledOnce();
 	});
 
-	it('start before a transaction that starts immediately after the commit requests its connection', async () => {
+	it('start before a transaction that starts immediately after the commit runs its executor', async () => {
 		const { db, connect, query, release } = setup();
 		const events: string[] = [];
 		connect.mockImplementation(async () => {
@@ -165,29 +202,32 @@ describe('After-commit listeners', () => {
 		});
 
 		await db.inTransaction(async () => {}, {
-			afterCommitListeners: [ async () => {
+			afterCommitListeners: [ async (_changes, { nativeQuery }) => {
 				events.push('transactional listener');
+				await nativeQuery(sql`select 1`);
 				transactionalListenerDone();
 			} ],
 			afterCommitListenersNonTransactional: [ async () => {
 				events.push('non-transactional listener');
 			} ],
 		});
-		events.length = 0;
+		expect(events).toEqual([]);
 
-		await db.inTransaction(async () => {
+		await db.inTransaction(async ({ nativeQuery }) => {
 			events.push('next transaction');
+			await nativeQuery(sql`select 1`);
 		});
 		await allDone;
 
 		expect(events).toEqual([
 			// The listeners are dispatched first
 			'non-transactional listener',
-			// Then the next transaction gets its connection, before the transaction of the listener
-			'connection request',
+			// Then the executor of the next transaction runs, before the transaction of the listener.
+			// Each transaction requests its connection on its first query.
 			'next transaction',
 			'connection request',
 			'transactional listener',
+			'connection request',
 		]);
 	});
 });
