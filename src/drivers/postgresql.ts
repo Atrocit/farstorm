@@ -75,11 +75,28 @@ export class PostgresqlDriver extends EventEmitter implements Driver {
 		let client: PoolClient | null = null;
 		let beginPromise: Promise<PoolClient> | null = null;
 		let finished = false;
+
+		// The pool listens for errors only on its idle clients. Without this listener, the `error` event of a lost
+		// connection that a transaction holds is unhandled, and stops the Node process.
+		let connectionError: Error | null = null;
+		const onConnectionError = (error: Error) => {
+			// A lost connection can emit more than one error. The first one has the cause.
+			connectionError ??= error;
+		};
+		// With an error, the pool closes the connection instead of giving it to another transaction
+		const release = (error?: Error) => {
+			if (client == null) return;
+			client.removeListener('error', onConnectionError);
+			client.release(error);
+			client = null;
+		};
+
 		const begin = () => {
 			beginPromise ??= (async () => {
 				// A failed acquisition rejects the query; there is no client to release
 				client = await self.acquireClient();
 				const acquiredClient = client;
+				acquiredClient.on('error', onConnectionError);
 				try {
 					await acquiredClient.query(beginQuery);
 				} catch (e) {
@@ -113,6 +130,7 @@ export class PostgresqlDriver extends EventEmitter implements Driver {
 				if (finished) throw new Error('Cannot run a query in a transaction that has already been committed or rolled back');
 				const transactionClient = await begin();
 				try {
+					if (connectionError != null) throw connectionError;
 					const result = await transactionClient.query(query, params);
 					if (Array.isArray(result)) {
 						return { rows: [].concat(...result.map(r => r.rows)) };
@@ -134,15 +152,25 @@ export class PostgresqlDriver extends EventEmitter implements Driver {
 				// A failed acquisition or `begin` rejects here, like a failed `commit`. After a failed `begin`, this does not
 				// release the client; the rollback that follows releases it.
 				const transactionClient = await beginPromise;
+				if (connectionError != null) throw connectionError;
 				await transactionClient.query('commit');
-				transactionClient.release();
+				release();
 			},
 			async rollback() {
 				finished = true;
 				const begun = await hasBegun();
 				if (client == null) return;
-				if (begun) await client.query('rollback');
-				client.release();
+				// A failed `rollback` must not keep the connection out of the pool. The pool closes the connection,
+				// and the database then rolls the transaction back.
+				let error = connectionError;
+				if (begun && error == null) {
+					try {
+						await client.query('rollback');
+					} catch (e) {
+						error = e instanceof Error ? e : new Error(String(e));
+					}
+				}
+				release(error ?? undefined);
 			},
 		};
 	}
