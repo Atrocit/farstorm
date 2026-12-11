@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { isOrmRelationGetter } from '../src/relations/ormRelationGetter';
 
 export function hideRelations<T>(input: T): T {
@@ -21,4 +22,11 @@ export async function drainMicrotasks(): Promise<void> {
 			process.nextTick(resolve);
 		});
 	}
+}
+
+/**
+ * A client as the pool of the PostgreSQL driver gives it out. It emits events like a real client.
+ */
+export function mockPooledClient<Query, Release>(query: Query, release: Release) {
+	return Object.assign(new EventEmitter(), { query, release });
 }
