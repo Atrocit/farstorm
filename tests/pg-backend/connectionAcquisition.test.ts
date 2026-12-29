@@ -39,6 +39,19 @@ describe('Postgres: connection acquisition', () => {
 		return { db, pool, cleanUp };
 	}
 
+	// Resolves when the client of the next transaction sees that its connection ended. This listens for `end` and not
+	// for `error`, because an `error` listener here would hide an `error` event that the driver does not handle.
+	function nextClientEnded(pool: Pool) {
+		return new Promise<void>((resolve) => {
+			pool.once('acquire', client => client.once('end', resolve));
+		});
+	}
+
+	// Closes a connection from the side of the database, through a second connection
+	async function terminateConnection(db: Farstorm<{}>, pid: number) {
+		await db.inTransaction(({ nativeQuery }) => nativeQuery(sql`select pg_terminate_backend(${pid});`));
+	}
+
 	// All connections are back in the pool, and no transaction waits for one
 	function expectAllConnectionsReleased(pool: Pool) {
 		expect(pool.waitingCount).toBe(0);
@@ -126,6 +139,44 @@ describe('Postgres: connection acquisition', () => {
 		// The pool of one connection still works, and the insert was rolled back
 		const rows = await db.inTransaction(({ nativeQuery }) => nativeQuery(sql`select id from connection_test;`));
 		expect(rows).toEqual([]);
+		await cleanUp();
+	});
+
+	it('rejects the transaction and keeps the pool intact when the connection is lost between two queries', async () => {
+		const { db, pool, cleanUp } = await setup(2);
+		db.on('error', () => {});
+		const connectionEnded = nextClientEnded(pool);
+
+		await expect(db.inTransaction(async ({ nativeQuery }) => {
+			const [ { pid } ] = await nativeQuery(sql`select pg_backend_pid() as pid;`);
+			await terminateConnection(db, pid);
+			await connectionEnded;
+			await nativeQuery(sql`select 1;`);
+		})).rejects.toThrow('terminating connection due to administrator command');
+		expectAllConnectionsReleased(pool);
+
+		const rows = await db.inTransaction(({ nativeQuery }) => nativeQuery(sql`select 1 as value;`));
+		expect(rows).toEqual([ { value: 1 } ]);
+		await cleanUp();
+	});
+
+	it('rejects the transaction and keeps the pool intact when the connection is lost during a query', async () => {
+		const { db, pool, cleanUp } = await setup(2);
+		db.on('error', () => {});
+
+		await expect(db.inTransaction(async ({ nativeQuery }) => {
+			const [ { pid } ] = await nativeQuery(sql`select pg_backend_pid() as pid;`);
+			// Wait for the two, so the second connection is back in the pool before this transaction ends
+			const [ longQuery ] = await Promise.allSettled([
+				nativeQuery(sql`select pg_sleep(60);`),
+				terminateConnection(db, pid),
+			]);
+			if (longQuery.status == 'rejected') throw longQuery.reason;
+		})).rejects.toThrow('terminating connection due to administrator command');
+		expectAllConnectionsReleased(pool);
+
+		const rows = await db.inTransaction(({ nativeQuery }) => nativeQuery(sql`select 1 as value;`));
+		expect(rows).toEqual([ { value: 1 } ]);
 		await cleanUp();
 	});
 });

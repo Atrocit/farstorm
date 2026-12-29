@@ -3,7 +3,7 @@ import { PgLiteDriver } from '../../src/drivers/pglite.js';
 import { PostgresqlDriver } from '../../src/drivers/postgresql.js';
 import type { Driver } from '../../src/drivers/Driver.js';
 import { Farstorm, sql } from '../../src/main.js';
-import { drainMicrotasks } from '../testHelpers.js';
+import { drainMicrotasks, mockPooledClient } from '../testHelpers.js';
 
 const connectionDetails = {
 	type: 'postgresql' as const,
@@ -20,7 +20,7 @@ const connectionDetails = {
 function mockPool(driver: PostgresqlDriver) {
 	const query = vi.fn().mockResolvedValue({ rows: [] });
 	const release = vi.fn();
-	const connect = vi.fn().mockResolvedValue({ query, release });
+	const connect = vi.fn().mockResolvedValue(mockPooledClient(query, release));
 	Object.assign(driver, { pool: { connect } });
 	return { query, release, connect };
 }
@@ -193,7 +193,7 @@ describe('After-commit listeners', () => {
 		const events: string[] = [];
 		connect.mockImplementation(async () => {
 			events.push('connection request');
-			return { query, release };
+			return mockPooledClient(query, release);
 		});
 
 		let transactionalListenerDone: () => void = () => {};

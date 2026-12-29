@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PostgresqlDriver } from '../../src/drivers/postgresql.js';
 import { Farstorm, sql } from '../../src/main.js';
-import { drainMicrotasks } from '../testHelpers.js';
+import { drainMicrotasks, mockPooledClient } from '../testHelpers.js';
 
 const connectionDetails = {
 	type: 'postgresql' as const,
@@ -17,9 +17,10 @@ const connectionDetails = {
 // Replaces the driver's pool with one that hands out a mocked client
 function mockPool(driver: PostgresqlDriver, query = vi.fn().mockResolvedValue({ rows: [] })) {
 	const release = vi.fn();
-	const connect = vi.fn().mockResolvedValue({ query, release });
+	const client = mockPooledClient(query, release);
+	const connect = vi.fn().mockResolvedValue(client);
 	Object.assign(driver, { pool: { connect } });
-	return { query, release, connect };
+	return { query, release, connect, client };
 }
 
 describe('PostgreSQL driver', () => {
@@ -36,7 +37,7 @@ describe('PostgreSQL driver', () => {
 		const release = vi.fn();
 		const connect = vi.fn()
 			.mockRejectedValueOnce(new Error('connection unavailable'))
-			.mockResolvedValue({ query, release });
+			.mockResolvedValue(mockPooledClient(query, release));
 		Object.assign(driver, { pool: { connect } });
 
 		const transaction = await driver.startTransaction({ readOnly: true });
@@ -120,7 +121,7 @@ describe('PostgreSQL driver', () => {
 		const { connect, release } = mockPool(driver, query);
 		let giveConnection: () => void = () => {};
 		connect.mockImplementation(() => new Promise((resolve) => {
-			giveConnection = () => resolve({ query, release });
+			giveConnection = () => resolve(mockPooledClient(query, release));
 		}));
 
 		const transaction = await driver.startTransaction();
@@ -219,6 +220,47 @@ describe('PostgreSQL driver', () => {
 		expect(release).toHaveBeenCalledOnce();
 	});
 
+	it('keeps the transaction error and closes the connection when the rollback fails', async () => {
+		const db = new Farstorm(connectionDetails, {});
+		const queryError = new Error('query failed');
+		const rollbackError = new Error('rollback failed');
+		const query = vi.fn((sqlQuery: string) => {
+			if (sqlQuery == 'select 1') return Promise.reject(queryError);
+			if (sqlQuery == 'rollback') return Promise.reject(rollbackError);
+			return Promise.resolve({ rows: [] });
+		});
+		const { release } = mockPool((db as unknown as { driver: PostgresqlDriver }).driver, query);
+		db.on('error', () => {});
+
+		await expect(db.inTransaction(async ({ nativeQuery }) => {
+			await nativeQuery(sql`select 1`);
+		})).rejects.toBe(queryError);
+
+		// The pool closes a connection that is released with an error
+		expect(release).toHaveBeenCalledOnce();
+		expect(release).toHaveBeenCalledWith(rollbackError);
+	});
+
+	it('rejects the commit and closes the connection when the connection is lost after the last query', async () => {
+		const driver = new PostgresqlDriver(connectionDetails);
+		const { query, release, client } = mockPool(driver);
+		const connectionError = new Error('Connection terminated unexpectedly');
+
+		const transaction = await driver.startTransaction();
+		await transaction.query('select 1', []);
+		// Without an `error` listener on the client, this emit throws. For a real client, that stops the process.
+		client.emit('error', connectionError);
+
+		await expect(transaction.commit()).rejects.toBe(connectionError);
+		await transaction.rollback();
+
+		// A lost connection gets no `commit` and no `rollback`
+		expect(query.mock.calls).toEqual([ [ 'begin;' ], [ 'select 1', [] ] ]);
+		expect(release).toHaveBeenCalledOnce();
+		expect(release).toHaveBeenCalledWith(connectionError);
+		expect(client.listenerCount('error')).toBe(0);
+	});
+
 	it('takes no connection and sends no SQL for after-commit listeners that return without querying', async () => {
 		const db = new Farstorm(connectionDetails, {});
 		const { query, release, connect } = mockPool((db as unknown as { driver: PostgresqlDriver }).driver);
@@ -259,7 +301,7 @@ describe('PostgreSQL driver', () => {
 		const { query, release, connect } = mockPool(driver);
 		let giveConnection: () => void = () => {};
 		connect.mockImplementation(() => new Promise((resolve) => {
-			giveConnection = () => resolve({ query, release });
+			giveConnection = () => resolve(mockPooledClient(query, release));
 		}));
 
 		const transaction = await driver.startTransaction();
