@@ -1,6 +1,4 @@
 {
-	// This is an alias to @tsconfig/node16: https://github.com/tsconfig/bases
-	"extends": "ts-node/node16/tsconfig.json",
 	"include": [
 		"src",
 		"**/*.ts",
@@ -16,9 +14,10 @@
 		"module": "NodeNext",
 		"moduleResolution": "NodeNext",
 		"esModuleInterop": true,
-		"downlevelIteration": true,
 		"target": "ES2023",
+		"lib": [ "ES2021" ],
 		"skipLibCheck": true,
+		"forceConsistentCasingInFileNames": true,
 		
 		// Output
 		"sourceMap": true,
